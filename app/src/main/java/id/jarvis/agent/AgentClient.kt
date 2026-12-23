@@ -37,11 +37,21 @@ object AgentClient {
         val isCancelled: () -> Boolean = { false }
     )
 
+    data class CallResult(val text: String, val usage: TokenUsage?)
+
     fun callAgent(
         agent: AgentProfile,
         history: List<ChatTurn>,
-        callbacks: StreamCallbacks
-    ): String {
+        callbacks: StreamCallbacks,
+        skills: List<SkillText> = emptyList()
+    ): String = callAgentWithUsage(agent, history, callbacks, skills).text
+
+    fun callAgentWithUsage(
+        agent: AgentProfile,
+        history: List<ChatTurn>,
+        callbacks: StreamCallbacks,
+        skills: List<SkillText> = emptyList()
+    ): CallResult {
         val base = UrlPolicy.requireAllowedApiBaseUrl(agent.baseUrl, agent.name)
         if (agent.apiKey.isBlank() && !UrlPolicy.isLocalOrPrivateHost(hostOf(base))) {
             throw Exception("API key belum diatur untuk ${agent.name}")
@@ -58,6 +68,7 @@ object AgentClient {
                 append("\n\nUser memory:\n")
                 append(agent.memory.trim())
             }
+            append(SkillPrompt.buildBlock(skills))
         }
 
         val isResponses = agent.providerType == "responses"
@@ -80,6 +91,7 @@ object AgentClient {
                 .put("model", agent.model)
                 .put("messages", messages)
                 .put("stream", true)
+                .put("stream_options", JSONObject().put("include_usage", true))
         }
 
         val request = Request.Builder()
@@ -110,9 +122,12 @@ object AgentClient {
 
             val contentType = body.contentType()?.toString()?.lowercase().orEmpty()
             val answer = StringBuilder()
+            var usage: TokenUsage? = null
 
             if (contentType.contains("application/json") && !contentType.contains("event-stream")) {
-                val text = parseNonStreaming(body.string(), isResponses)
+                val rawBody = body.string()
+                usage = try { UsageParser.fromJson(JSONObject(rawBody)) } catch (_: Exception) { null }
+                val text = parseNonStreaming(rawBody, isResponses)
                 if (text.isNotEmpty()) {
                     answer.append(text)
                     callbacks.onDelta(answer.toString())
@@ -125,6 +140,7 @@ object AgentClient {
                     if (!line.startsWith("data:")) continue
                     val data = line.removePrefix("data:").trim()
                     if (SseParser.isDone(data)) break
+                    UsageParser.fromSseData(data)?.let { usage = it }
                     val chunk = SseParser.deltaFromData(data, isResponses)
                     if (chunk.isNotEmpty()) {
                         answer.append(chunk)
@@ -133,9 +149,10 @@ object AgentClient {
                 }
             }
 
-            return answer.toString().ifBlank {
+            val finalText = answer.toString().ifBlank {
                 if (callbacks.isCancelled()) "(Dihentikan)" else "Tidak ada teks terbaca dari provider."
             }
+            return CallResult(finalText, usage)
         }
     }
 
