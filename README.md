@@ -22,7 +22,20 @@ programmatic UI (no Compose), and only free/open-source dependencies (see
   strikethrough) via Markwon — no WebView needed for chat.
 - **Approval Safe Mode**: Optional confirmation prompt before sending requests on any agent profile.
 - **Memory & Soul (per-agent)**: Edit facts/context and persona instructions independently for each agent.
-- **Skills (`SKILL.md` / ZIP)**: Download public skill packages from GitHub (compatible with OpenClaw/Hermes skill repos).
+- **Beginner wizard**: While no API agent is configured, Chat shows a 3-step
+  guide (install free presets → paste API key → Check All) with buttons that
+  jump straight to each action. Dismissible; re-openable from Control.
+- **Skills (`SKILL.md` / ZIP)**: Download public skill packages from GitHub
+  (compatible with OpenClaw/Hermes skill repos), enable per agent, and the
+  active SKILL.md content is injected into that agent's system prompt for
+  chat, compare, and fallback (capped at 8k chars/skill, 24k total).
+- **Encrypted settings export/import**: Agents, memory, soul, active skills,
+  and router settings to a password-encrypted file (AES-256-GCM +
+  PBKDF2-HMAC-SHA256, Storage Access Framework). API keys are included only
+  on explicit opt-in (default off). Wrong password fails cleanly.
+- **Real token usage**: Provider `usage` fields (Chat Completions and
+  Responses API, including streaming final events) are recorded and shown as
+  real tokens; estimates are kept separate and marked with `~`.
 - **Control Hub**: Timestamped Activity Log (never logs API keys, tokens, or prompt text) + local Connectors manager.
 
 ## Security
