@@ -4,6 +4,7 @@ import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.Intent
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
@@ -99,6 +100,15 @@ class MainActivity : Activity() {
     private var activeWebView: WebView? = null
     private var selectedWebAgentId: String = ""
     private val healthMap = ConcurrentHashMap<String, AgentClient.HealthResult>()
+    private var pendingExportPassword: String = ""
+    private var pendingExportIncludeKeys: Boolean = false
+    private var pendingImportText: String = ""
+
+    private companion object {
+        const val REQ_EXPORT_DOC = 4101
+        const val REQ_IMPORT_DOC = 4102
+        const val KEY_WIZARD_DISMISSED = "wizard_dismissed"
+    }
 
     // Muse-inspired dark obsidian + electric blue/violet palette
     private val cBg = Color.parseColor("#0B0E14")
@@ -533,6 +543,7 @@ class MainActivity : Activity() {
 
     private fun showChat() {
         val screen = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        buildWizardCard()?.let { screen.addView(it) }
 
         val scroll = baseScroll()
         chatScroll = scroll
@@ -860,7 +871,8 @@ class MainActivity : Activity() {
                         usedCall = call
                         activeCalls.add(call)
                     },
-                    isCancelled = { cancelRequested }
+                    isCancelled = { cancelRequested },
+                    skillsFor = { a -> loadActiveSkills(a) }
                 )
                 val tag = if (res.fellBack) {
                     "Fallback #${res.attempts - 1} · ${res.usedAgent.name} · ${res.usedAgent.model}"
@@ -982,7 +994,8 @@ class MainActivity : Activity() {
             ioScope.launch {
                 var usedCall: Call? = null
                 try {
-                    val result = AgentClient.callAgent(
+                    val t0 = System.currentTimeMillis()
+                    val callResult = AgentClient.callAgentWithUsage(
                         target,
                         singleHistory,
                         AgentClient.StreamCallbacks(
@@ -997,7 +1010,15 @@ class MainActivity : Activity() {
                                 activeCalls.add(call)
                             },
                             isCancelled = { cancelRequested }
-                        )
+                        ),
+                        loadActiveSkills(target)
+                    )
+                    val result = callResult.text
+                    val realTok = callResult.usage?.totalTokens ?: 0L
+                    RouterStore.recordResult(
+                        prefs, target.id, true, System.currentTimeMillis() - t0,
+                        if (realTok > 0L) 0L else RouterStore.estimateTokens(prompt + result),
+                        "200 OK", realTokens = realTok
                     )
                     appendAssistantTurn(originAgentId, ChatTurn("assistant", result, "${target.glyph} ${target.name} · ${target.model}"))
                     AgentStore.logActivity(prefs, target.name, "compare.done", "${target.model} finished", "ok")
@@ -1454,7 +1475,7 @@ class MainActivity : Activity() {
         val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val a = currentAgent()
 
-        body.addView(sectionHeader("Skills", "Eksperimental: paket SKILL.md tersimpan lokal, belum otomatis masuk ke prompt agent."))
+        body.addView(sectionHeader("Skills", "Skill aktif untuk ${a.name} benar-benar disisipkan ke system prompt saat chat, compare, dan fallback (dibatasi ${SkillPrompt.MAX_TOTAL_CHARS / 1000} ribu karakter total)."))
 
         val soulCard = card()
         val head = LinearLayout(this).apply {
@@ -1505,14 +1526,51 @@ class MainActivity : Activity() {
                 top.addView(orb, LinearLayout.LayoutParams(dp(32), dp(32)).apply { rightMargin = dp(10) })
                 val info = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
                 info.addView(label(file.name, 14f, cText, bold = true, maxLines = 1))
-                info.addView(label(if (file.isDirectory) "Package folder · local" else "Skill file · local", 11f, cMuted))
+                val skillContent = readSkillContent(file)
+                val activeForAgent = file.name in a.enabledSkills
+                info.addView(
+                    label(
+                        (if (file.isDirectory) "Package folder" else "Skill file") +
+                            " · ${skillContent.length} karakter" +
+                            if (skillContent.isBlank()) " · SKILL.md tidak ditemukan" else "",
+                        11f, cMuted
+                    )
+                )
+                if (activeForAgent) {
+                    info.addView(label("● AKTIF untuk ${a.name}", 11f, cGreen, bold = true))
+                }
                 top.addView(info, LinearLayout.LayoutParams(0, -2, 1f))
                 top.addView(pillButton("Remove", bgColor = Color.parseColor("#2A1A21"), textColor = cDanger, borderColor = Color.parseColor("#472630")) {
                     file.deleteRecursively()
+                    agents.replaceAll { ag -> ag.copy(enabledSkills = ag.enabledSkills - file.name) }
+                    AgentStore.saveAgents(prefs, agents)
                     AgentStore.logActivity(prefs, "Skills", "skill.remove", file.name, "info")
                     showSkills()
                 })
                 item.addView(top)
+                val toggle = CheckBox(this).apply {
+                    text = "Aktifkan untuk ${a.name} (masuk system prompt)"
+                    setTextColor(cSubtext)
+                    isChecked = activeForAgent
+                    isEnabled = skillContent.isNotBlank()
+                    setOnCheckedChangeListener { _, checked ->
+                        val idx = agents.indexOfFirst { it.id == a.id }
+                        if (idx >= 0) {
+                            val cur = agents[idx]
+                            agents[idx] = cur.copy(
+                                enabledSkills = if (checked) (cur.enabledSkills + file.name).distinct()
+                                else cur.enabledSkills - file.name
+                            )
+                            AgentStore.saveAgents(prefs, agents)
+                            AgentStore.logActivity(
+                                prefs, a.name,
+                                if (checked) "skill.enable" else "skill.disable", file.name, "info"
+                            )
+                            showSkills()
+                        }
+                    }
+                }
+                item.addView(toggle)
                 body.addView(item)
             }
         }
@@ -1650,6 +1708,32 @@ class MainActivity : Activity() {
         }, LinearLayout.LayoutParams(-2, -2))
         ossCard.addView(ossBtns)
         body.addView(ossCard)
+
+        // Encrypted settings export/import + beginner wizard
+        val backupCard = card(14).apply {
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(14) }
+        }
+        backupCard.addView(label("Ekspor / Impor Pengaturan", 14.5f, cText, bold = true))
+        backupCard.addView(space(3))
+        backupCard.addView(
+            label(
+                "Agent, memory, soul, skill aktif, dan pengaturan router disimpan ke file terenkripsi password (AES-GCM). API key hanya ikut kalau kamu mencentang opsinya saat ekspor.",
+                12f, cMuted
+            )
+        )
+        backupCard.addView(space(10))
+        val backupBtns = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        backupBtns.addView(primaryButton("Ekspor…") { openExportDialog() },
+            LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(6) })
+        backupBtns.addView(pillButton("Impor…", bgColor = cSurface2) { startImportPick() },
+            LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = dp(6) })
+        backupCard.addView(backupBtns)
+        backupCard.addView(space(8))
+        backupCard.addView(pillButton("Tampilkan lagi panduan pemula", bgColor = cSurface2) {
+            prefs.edit().putBoolean(KEY_WIZARD_DISMISSED, false).apply()
+            selectTab(Tab.CHAT)
+        })
+        body.addView(backupCard)
 
         // Connectors section
         val connHeader = LinearLayout(this).apply {
@@ -1922,7 +2006,12 @@ class MainActivity : Activity() {
             }
             val info = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
             info.addView(label("${a.glyph} ${a.name}", 14f, cText, bold = true, maxLines = 1))
-            val sub = if (a.isWeb) a.webUrl else "${a.model} · ${st.successes} ok / ${st.errors} err · ~${st.estTokens} tok"
+            val tokLabel = when {
+                st.realTokens > 0L && st.estTokens > 0L -> "${st.realTokens} tok asli + ~${st.estTokens} tok perkiraan"
+                st.realTokens > 0L -> "${st.realTokens} tok asli"
+                else -> "~${st.estTokens} tok perkiraan"
+            }
+            val sub = if (a.isWeb) a.webUrl else "${a.model} · ${st.successes} ok / ${st.errors} err · $tokLabel"
             info.addView(label(sub, 11f, cMuted, maxLines = 1))
             info.addView(label("● $badgeText${if (hp != null && hp.detail.isNotBlank()) " — ${hp.detail}" else ""}", 11f, badgeColor, bold = true, maxLines = 1))
             row.addView(info, LinearLayout.LayoutParams(0, -2, 1f))
@@ -2031,6 +2120,280 @@ class MainActivity : Activity() {
                 }
             }
         }
+    }
+
+
+    // ─── BEGINNER WIZARD ─────────────────────────────────────────────────────────
+
+    private fun buildWizardCard(): LinearLayout? {
+        val hasConfigured = agents.any { !it.isWeb && it.isConfigured }
+        val dismissed = prefs.getBoolean(KEY_WIZARD_DISMISSED, false)
+        if (!WizardLogic.shouldShow(hasConfigured, dismissed)) return null
+        val hasFreePreset = agents.any { a ->
+            RouterStore.freeCatalog.any { it.baseUrl.equals(a.baseUrl, ignoreCase = true) && it.model == a.model }
+        }
+        val card = card(15, Color.parseColor("#141E33")).apply {
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
+                leftMargin = dp(12); rightMargin = dp(12); topMargin = dp(8); bottomMargin = dp(4)
+            }
+        }
+        card.addView(label("Baru di sini? Tiga langkah beres", 16f, cText, bold = true))
+        card.addView(space(3))
+        card.addView(
+            label(
+                "Belum ada agent API yang siap. Ikuti urutannya, santai aja.",
+                12.5f, cMuted
+            )
+        )
+        card.addView(space(12))
+        card.addView(label("1 · Pasang preset AI gratis", 13.5f, cText, bold = true))
+        card.addView(label("12 provider gratis/murah langsung terpasang. Key tetap punya kamu sendiri.", 12f, cMuted))
+        card.addView(space(6))
+        card.addView(primaryButton(if (hasFreePreset) "Preset sudah terpasang ✓" else "Pasang preset gratis") {
+            installAllFreeProviders()
+            selectTab(Tab.CHAT)
+        })
+        card.addView(space(12))
+        card.addView(label("2 · Tempel API key kamu", 13.5f, cText, bold = true))
+        card.addView(label("Ambil key gratis dari provider pilihanmu (mis. Groq atau Google AI Studio), lalu tempel di editor agent. Key terenkripsi di HP ini.", 12f, cMuted))
+        card.addView(space(6))
+        card.addView(pillButton("Isi API key sekarang", bgColor = cSurface2) {
+            val target = agents.firstOrNull { !it.isWeb && !it.isConfigured } ?: currentAgent()
+            openAgentEditor(target, isNew = false)
+        })
+        card.addView(space(12))
+        card.addView(label("3 · Tes koneksi", 13.5f, cText, bold = true))
+        card.addView(label("Check All memastikan agent online. Habis itu langsung chat di bawah.", 12f, cMuted))
+        card.addView(space(6))
+        val row3 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        row3.addView(pillButton("● Check All", bgColor = cSurface2) {
+            selectTab(Tab.ROUTER)
+            checkAllAgentsHealth()
+        }, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(6) })
+        row3.addView(pillButton("Lewati panduan", bgColor = cSurface2, textColor = cMuted) {
+            prefs.edit().putBoolean(KEY_WIZARD_DISMISSED, true).apply()
+            showChat()
+        }, LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = dp(6) })
+        card.addView(row3)
+        return card
+    }
+
+    // ─── SKILLS IN PROMPT ────────────────────────────────────────────────────────
+
+    /** Reads SKILL.md content from an installed skill file/folder; "" if none found. */
+    private fun readSkillContent(file: File): String {
+        return try {
+            when {
+                file.isFile -> file.readText().take(SkillPrompt.MAX_PER_SKILL_CHARS * 2)
+                file.isDirectory -> {
+                    val direct = File(file, "SKILL.md")
+                    val found = when {
+                        direct.isFile -> direct
+                        else -> file.walkTopDown().maxDepth(3)
+                            .firstOrNull { it.isFile && it.name.equals("SKILL.md", ignoreCase = true) }
+                    }
+                    found?.readText()?.take(SkillPrompt.MAX_PER_SKILL_CHARS * 2).orEmpty()
+                }
+                else -> ""
+            }
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    private fun loadActiveSkills(agent: AgentProfile): List<SkillText> {
+        if (agent.enabledSkills.isEmpty()) return emptyList()
+        val dir = File(filesDir, "skills")
+        return agent.enabledSkills.mapNotNull { name ->
+            val f = File(dir, name)
+            if (!f.exists()) return@mapNotNull null
+            val content = readSkillContent(f)
+            if (content.isBlank()) null else SkillText(name, content)
+        }
+    }
+
+    // ─── ENCRYPTED SETTINGS EXPORT / IMPORT ─────────────────────────────────────
+
+    private fun openExportDialog() {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(4))
+        }
+        val pass1 = styledInput("Password file ekspor (min. 6 karakter)", secret = true)
+        val pass2 = styledInput("Ulangi password", secret = true)
+        val includeKeys = CheckBox(this).apply {
+            text = "Sertakan API key di dalam file (terenkripsi password ini)"
+            setTextColor(cSubtext)
+            isChecked = false
+        }
+        box.addView(label("File berisi agent, memory, soul, skill aktif, dan pengaturan router.", 12f, cMuted))
+        box.addView(space(8))
+        box.addView(pass1); box.addView(space(8)); box.addView(pass2); box.addView(space(6))
+        box.addView(includeKeys)
+        box.addView(space(4))
+        box.addView(label("Tanpa centang, API key tidak ikut dan harus diisi ulang setelah impor.", 11.5f, cAmber))
+        AlertDialog.Builder(this)
+            .setTitle("Ekspor pengaturan")
+            .setView(box)
+            .setPositiveButton("Pilih lokasi file…") { _, _ ->
+                val p1 = pass1.text.toString()
+                if (p1.length < 6) {
+                    Toast.makeText(this, "Password minimal 6 karakter.", Toast.LENGTH_LONG).show()
+                    return@setPositiveButton
+                }
+                if (p1 != pass2.text.toString()) {
+                    Toast.makeText(this, "Password tidak sama.", Toast.LENGTH_LONG).show()
+                    return@setPositiveButton
+                }
+                pendingExportPassword = p1
+                pendingExportIncludeKeys = includeKeys.isChecked
+                val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "application/json"
+                    putExtra(Intent.EXTRA_TITLE, "jarvis-settings.json")
+                }
+                startActivityForResult(intent, REQ_EXPORT_DOC)
+            }
+            .setNegativeButton("Batal", null)
+            .show()
+    }
+
+    private fun startImportPick() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+        }
+        startActivityForResult(intent, REQ_IMPORT_DOC)
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        val uri = data?.data ?: return
+        if (resultCode != RESULT_OK) return
+        when (requestCode) {
+            REQ_EXPORT_DOC -> writeExportFile(uri)
+            REQ_IMPORT_DOC -> readImportFile(uri)
+        }
+    }
+
+    private fun writeExportFile(uri: Uri) {
+        val password = pendingExportPassword
+        val includeKeys = pendingExportIncludeKeys
+        pendingExportPassword = ""
+        ioScope.launch {
+            try {
+                val bundle = SettingsBundleCodec.encode(
+                    agents = agents.toList(),
+                    activeAgentId = activeAgentId,
+                    tokenSaver = RouterStore.isTokenSaverEnabled(prefs),
+                    roundRobin = RouterStore.isRoundRobinEnabled(prefs),
+                    includeKeys = includeKeys
+                )
+                val envelope = SettingsCrypto.encrypt(password, bundle)
+                contentResolver.openOutputStream(uri)?.use { it.write(envelope.toByteArray(Charsets.UTF_8)) }
+                    ?: throw Exception("Tidak bisa membuka file tujuan")
+                AgentStore.logActivity(
+                    prefs, "Settings", "settings.export",
+                    "${agents.size} agent · key ${if (includeKeys) "ikut" else "tidak ikut"}", "ok"
+                )
+                runOnUiThread {
+                    Toast.makeText(this@MainActivity, "Ekspor beres. Simpan passwordnya baik-baik.", Toast.LENGTH_LONG).show()
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    Toast.makeText(this@MainActivity, "Ekspor gagal: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    private fun readImportFile(uri: Uri) {
+        ioScope.launch {
+            try {
+                val bytes = contentResolver.openInputStream(uri)?.use { input ->
+                    val buf = java.io.ByteArrayOutputStream()
+                    val chunk = ByteArray(8192)
+                    var total = 0
+                    while (true) {
+                        val read = input.read(chunk)
+                        if (read < 0) break
+                        total += read
+                        if (total > 5 * 1024 * 1024) throw Exception("File terlalu besar (>5MB)")
+                        buf.write(chunk, 0, read)
+                    }
+                    buf.toByteArray()
+                } ?: throw Exception("Tidak bisa membaca file")
+                pendingImportText = String(bytes, Charsets.UTF_8)
+                runOnUiThread { openImportPasswordDialog() }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    Toast.makeText(this@MainActivity, "Impor gagal: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    private fun openImportPasswordDialog() {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(4))
+        }
+        val pass = styledInput("Password file ekspor", secret = true)
+        box.addView(pass)
+        AlertDialog.Builder(this)
+            .setTitle("Impor pengaturan")
+            .setView(box)
+            .setPositiveButton("Buka file") { _, _ ->
+                val password = pass.text.toString()
+                ioScope.launch {
+                    try {
+                        val plaintext = SettingsCrypto.decrypt(password, pendingImportText)
+                        val bundle = SettingsBundleCodec.decode(plaintext)
+                        runOnUiThread { confirmImport(bundle) }
+                    } catch (e: Exception) {
+                        // Clean failure: existing data untouched.
+                        runOnUiThread {
+                            Toast.makeText(this@MainActivity, "Impor gagal: ${e.message}", Toast.LENGTH_LONG).show()
+                        }
+                    } finally {
+                        pendingImportText = ""
+                    }
+                }
+            }
+            .setNegativeButton("Batal") { _, _ -> pendingImportText = "" }
+            .show()
+    }
+
+    private fun confirmImport(bundle: SettingsBundle) {
+        AlertDialog.Builder(this)
+            .setTitle("Ganti pengaturan sekarang?")
+            .setMessage(
+                "File berisi ${bundle.agents.size} agent" +
+                    (if (bundle.includesKeys) " termasuk API key." else " tanpa API key (isi ulang setelah impor).") +
+                    "\n\nAgent yang sekarang ada akan diganti. Riwayat chat per agent tidak ikut berubah."
+            )
+            .setPositiveButton("Impor & ganti") { _, _ ->
+                agents.clear()
+                agents.addAll(bundle.agents)
+                activeAgentId = bundle.agents.firstOrNull { it.id == bundle.activeAgentId }?.id
+                    ?: bundle.agents.first().id
+                AgentStore.saveAgents(prefs, agents)
+                AgentStore.setActiveId(prefs, activeAgentId)
+                RouterStore.setTokenSaverEnabled(prefs, bundle.tokenSaver)
+                RouterStore.setRoundRobinEnabled(prefs, bundle.roundRobin)
+                selectedWebAgentId = agents.firstOrNull { it.isWeb }?.id.orEmpty()
+                loadActiveHistory()
+                AgentStore.logActivity(
+                    prefs, "Settings", "settings.import",
+                    "${bundle.agents.size} agent · key ${if (bundle.includesKeys) "ikut" else "tidak ikut"}", "ok"
+                )
+                refreshHeader()
+                Toast.makeText(this, "Impor beres.", Toast.LENGTH_LONG).show()
+                selectTab(Tab.AGENTS)
+            }
+            .setNegativeButton("Batal", null)
+            .show()
     }
 
     // ─── HELPERS ─────────────────────────────────────────────────────────────────
