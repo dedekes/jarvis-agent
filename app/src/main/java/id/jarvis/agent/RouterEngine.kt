@@ -3,7 +3,7 @@ package id.jarvis.agent
 import android.content.SharedPreferences
 import org.json.JSONArray
 import org.json.JSONObject
-import java.net.HttpURLConnection
+import okhttp3.Call
 import java.util.UUID
 
 data class RouterCombo(
@@ -290,7 +290,7 @@ object RouterStore {
         tokenSaver: Boolean,
         onStatus: (String) -> Unit,
         onDelta: (AgentProfile, String) -> Unit,
-        onConnection: (HttpURLConnection) -> Unit,
+        onConnection: (Call) -> Unit,
         isCancelled: () -> Boolean
     ): RouteResult {
         val now = System.currentTimeMillis()
@@ -322,7 +322,7 @@ object RouterStore {
                     preparedHistory,
                     AgentClient.StreamCallbacks(
                         onDelta = { partial -> onDelta(agent, partial) },
-                        onConnection = onConnection,
+                        onCall = onConnection,
                         isCancelled = isCancelled
                     )
                 )
@@ -336,6 +336,7 @@ object RouterStore {
                 )
                 return RouteResult(out, agent, idx + 1, idx > 0)
             } catch (e: Exception) {
+                if (isCancelled()) throw Exception("Dihentikan")
                 val latency = System.currentTimeMillis() - t0
                 val msg = e.message.orEmpty()
                 val is429 = msg.contains("429") || msg.contains("rate", ignoreCase = true) || msg.contains("quota", ignoreCase = true)
