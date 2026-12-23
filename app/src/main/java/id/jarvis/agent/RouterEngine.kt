@@ -44,6 +44,8 @@ data class AgentStats(
     val successes: Int = 0,
     val errors: Int = 0,
     val estTokens: Long = 0L,
+    /** Tokens actually reported by the provider (usage field). 0 = none reported yet. */
+    val realTokens: Long = 0L,
     val lastLatencyMs: Long = 0L,
     val lastStatus: String = "—",
     val cooldownUntilMs: Long = 0L
@@ -55,6 +57,7 @@ data class AgentStats(
         .put("successes", successes)
         .put("errors", errors)
         .put("estTokens", estTokens)
+        .put("realTokens", realTokens)
         .put("lastLatencyMs", lastLatencyMs)
         .put("lastStatus", lastStatus)
         .put("cooldownUntilMs", cooldownUntilMs)
@@ -68,6 +71,7 @@ data class AgentStats(
                 successes = obj.optInt("successes", 0),
                 errors = obj.optInt("errors", 0),
                 estTokens = obj.optLong("estTokens", 0L),
+                realTokens = obj.optLong("realTokens", 0L),
                 lastLatencyMs = obj.optLong("lastLatencyMs", 0L),
                 lastStatus = obj.optString("lastStatus", "—"),
                 cooldownUntilMs = obj.optLong("cooldownUntilMs", 0L)
@@ -225,7 +229,8 @@ object RouterStore {
         latencyMs: Long,
         estTokens: Long,
         statusLabel: String,
-        rateLimited: Boolean = false
+        rateLimited: Boolean = false,
+        realTokens: Long = 0L
     ) {
         val raw = prefs.getString(KEY_STATS, "{}").orEmpty()
         val root = try { JSONObject(raw) } catch (_: Exception) { JSONObject() }
@@ -236,6 +241,7 @@ object RouterStore {
             successes = old.successes + if (success) 1 else 0,
             errors = old.errors + if (success) 0 else 1,
             estTokens = old.estTokens + estTokens.coerceAtLeast(0L),
+            realTokens = old.realTokens + realTokens.coerceAtLeast(0L),
             lastLatencyMs = latencyMs,
             lastStatus = statusLabel.take(24),
             cooldownUntilMs = cooldown
@@ -291,7 +297,8 @@ object RouterStore {
         onStatus: (String) -> Unit,
         onDelta: (AgentProfile, String) -> Unit,
         onConnection: (Call) -> Unit,
-        isCancelled: () -> Boolean
+        isCancelled: () -> Boolean,
+        skillsFor: (AgentProfile) -> List<SkillText> = { emptyList() }
     ): RouteResult {
         val now = System.currentTimeMillis()
         val stats = loadAllStats(prefs)
@@ -317,22 +324,25 @@ object RouterStore {
                 onStatus("Fallback #$idx → ${agent.name} (${agent.model})")
             }
             try {
-                val out = AgentClient.callAgent(
+                val result = AgentClient.callAgentWithUsage(
                     agent,
                     preparedHistory,
                     AgentClient.StreamCallbacks(
                         onDelta = { partial -> onDelta(agent, partial) },
                         onCall = onConnection,
                         isCancelled = isCancelled
-                    )
+                    ),
+                    skillsFor(agent)
                 )
+                val out = result.text
                 val latency = System.currentTimeMillis() - t0
-                val tokens = (promptChars + out.length) / 4L
-                recordResult(prefs, agent.id, true, latency, tokens, "200 OK")
+                val real = result.usage?.totalTokens ?: 0L
+                val est = if (real > 0L) 0L else (promptChars + out.length) / 4L
+                recordResult(prefs, agent.id, true, latency, est, "200 OK", realTokens = real)
                 AgentStore.logActivity(
                     prefs, agent.name,
                     if (idx > 0) "router.fallback" else "router.ok",
-                    "${agent.model} · ${latency}ms · ~${tokens}tok", "ok"
+                    "${agent.model} · ${latency}ms · " + if (real > 0L) "${real}tok" else "~${est}tok", "ok"
                 )
                 return RouteResult(out, agent, idx + 1, idx > 0)
             } catch (e: Exception) {
