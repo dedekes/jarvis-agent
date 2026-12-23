@@ -3,117 +3,400 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="theme-color" content="#0d1117">
-<title>JARVIS · Preview</title>
+<meta name="theme-color" content="#0b0e14">
+<title>JARVIS · Personal AI Agent</title>
 <style>
-:root{color-scheme:dark;--bg:#0d1117;--panel:#161b22;--line:#26303b;--cyan:#7dd2ff;--text:#e6edf3;--muted:#9aa8b5}
+:root{
+  color-scheme:dark;
+  --bg:#0b0e14;
+  --nav:#10141d;
+  --surface:#141925;
+  --surface2:#1c2333;
+  --border:#263147;
+  --text:#f1f5f9;
+  --sub:#cbd5e1;
+  --muted:#8b9bb4;
+  --blue:#4f8cff;
+  --violet:#8b5cf6;
+  --cyan:#56ccf2;
+  --green:#34d399;
+  --amber:#fbbf24;
+  --danger:#f87171;
+  --grad:linear-gradient(135deg,#3b6ef6,#6d5af6);
+  --orb:linear-gradient(135deg,#4f8cff,#8b5cf6);
+}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--text);font:15px system-ui,-apple-system,Segoe UI,sans-serif;height:100dvh}
-.app{max-width:900px;height:100%;margin:auto;display:flex;flex-direction:column;padding:14px}
-.top{display:flex;align-items:center;gap:8px;border-bottom:1px solid var(--line);padding:4px 0 12px}
-.brand{font-size:21px;font-weight:700;color:var(--cyan);margin-right:auto;letter-spacing:.08em}
-.btn{border:1px solid var(--line);background:var(--panel);color:var(--text);border-radius:10px;padding:9px 12px;font:inherit;cursor:pointer}
-.btn:hover{border-color:var(--cyan)}
-.status{color:var(--muted);font-size:12px;padding:10px 2px}
-.feed{flex:1;overflow:auto;padding:8px 2px 20px;display:flex;flex-direction:column;gap:12px}
-.bubble{max-width:min(78%,680px);padding:12px 15px;border-radius:15px;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere}
-.assistant{align-self:flex-start;background:#1f2731}
-.user{align-self:flex-end;background:#21557d}
-.composer{display:flex;gap:8px;padding-top:10px;border-top:1px solid var(--line)}
-textarea,input{font:inherit;color:var(--text);background:#10151c;border:1px solid var(--line);border-radius:10px;padding:11px;outline:none}
-textarea:focus,input:focus{border-color:var(--cyan)}
-textarea{resize:none;flex:1;min-height:46px;max-height:140px}
-.send{background:#176b9a;border:0;font-weight:650;padding-inline:18px}
-.overlay{position:fixed;inset:0;background:#0009;display:none;place-items:center;padding:16px}
-.dialog{width:min(480px,100%);background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:18px;box-shadow:0 20px 60px #0008}
-.dialog h2{font-size:18px;margin:0 0 14px}
-.dialog label{display:block;color:var(--muted);font-size:13px;margin:12px 0 5px}
-.dialog input,.dialog textarea{width:100%}
-.dialog textarea{min-height:100px}
-.actions{display:flex;justify-content:flex-end;gap:8px;margin-top:15px}
-.note{font-size:12px;color:var(--muted);margin:10px 0 0;line-height:1.4}
-.close{position:absolute;inset:0;cursor:pointer}
-.empty{align-self:center;text-align:center;color:var(--muted);margin:auto}
-.empty b{display:block;font-size:25px;color:var(--cyan);margin-bottom:6px}
-@media(max-width:520px){.app{padding:10px}.bubble{max-width:90%}.top{gap:5px}.btn{padding:8px 9px;font-size:13px}.brand{font-size:19px}}
+body{
+  margin:0;
+  background:radial-gradient(circle at 50% -10%,#1a2238 0%,var(--bg) 45%);
+  color:var(--text);
+  font:15px/1.5 Inter,system-ui,-apple-system,Segoe UI,Roboto,sans-serif;
+  height:100dvh;
+  overflow:hidden;
+}
+.app{
+  max-width:780px;
+  height:100%;
+  margin:auto;
+  display:flex;
+  flex-direction:column;
+  background:transparent;
+}
+.topbar{
+  display:flex;
+  align-items:center;
+  gap:11px;
+  padding:12px 16px;
+  border-bottom:1px solid #1d2638;
+  backdrop-filter:blur(12px);
+}
+.orb{
+  width:36px;height:36px;border-radius:999px;
+  background:var(--orb);
+  display:grid;place-items:center;
+  color:#fff;font-weight:700;font-size:15px;
+  box-shadow:0 6px 20px #4f8cff44;
+  flex-shrink:0;
+}
+.orb.lg{
+  width:68px;height:68px;font-size:28px;
+  box-shadow:0 12px 40px #6d5af666;
+  animation:pulse 3s ease-in-out infinite;
+}
+.orb.sm{width:26px;height:26px;font-size:11px;box-shadow:none;margin-top:2px}
+@keyframes pulse{0%,100%{transform:scale(1);opacity:1}50%{transform:scale(.95);opacity:.82}}
+.brand-col{flex:1;min-width:0}
+.brand-row{display:flex;align-items:center;gap:7px}
+.brand{font-size:17px;font-weight:700;letter-spacing:.03em}
+.badge{
+  font-size:9px;font-weight:700;letter-spacing:.08em;
+  color:var(--cyan);background:#17283d;
+  padding:2px 6px;border-radius:6px;
+}
+.status{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--muted);margin-top:1px}
+.dot{width:7px;height:7px;border-radius:99px;background:var(--green)}
+.icon-btn{
+  width:38px;height:38px;border-radius:12px;
+  border:1px solid var(--border);
+  background:var(--surface2);color:var(--sub);
+  display:grid;place-items:center;cursor:pointer;font-size:15px;
+  transition:.15s ease;
+}
+.icon-btn:hover{border-color:var(--blue);color:#fff;transform:translateY(-1px)}
+.content{flex:1;overflow:auto;padding:14px 16px;display:flex;flex-direction:column}
+.pane{display:none;flex-direction:column;flex:1;animation:fade .18s ease}
+.pane.active{display:flex}
+@keyframes fade{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
+.hero{
+  margin:auto 0;padding:24px 6px 12px;
+  display:flex;flex-direction:column;align-items:center;text-align:center;
+}
+.hero h1{margin:18px 0 6px;font-size:27px;letter-spacing:-.02em}
+.hero p{margin:0 0 24px;color:var(--muted);max-width:420px;font-size:14px}
+.sug-label{width:100%;text-align:left;font-size:11px;font-weight:700;letter-spacing:.06em;color:var(--muted);margin:0 0 8px 4px}
+.chips{width:100%;display:flex;flex-direction:column;gap:9px}
+.chip{
+  width:100%;display:flex;align-items:center;justify-content:space-between;
+  padding:13px 15px;border-radius:16px;
+  border:1px solid var(--border);background:var(--surface);
+  color:var(--sub);font:inherit;font-size:13.5px;cursor:pointer;
+  text-align:left;transition:.15s ease;
+}
+.chip:hover{border-color:var(--blue);background:var(--surface2);color:#fff}
+.feed{display:flex;flex-direction:column;gap:12px;padding-bottom:10px}
+.msg-row{display:flex;gap:8px;align-items:flex-start}
+.msg-row.user{justify-content:flex-end}
+.bubble{
+  max-width:min(82%,600px);padding:11px 15px;border-radius:20px;
+  white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.45;font-size:14.5px;
+}
+.msg-row.assistant .bubble{background:var(--surface);border:1px solid var(--border);color:var(--text)}
+.msg-row.user .bubble{background:var(--grad);color:#fff}
+.composer-wrap{padding:8px 14px 10px}
+.composer-pill{
+  display:flex;align-items:flex-end;gap:8px;
+  background:var(--surface);border:1px solid var(--border);
+  border-radius:26px;padding:7px 8px 7px 14px;
+  transition:border-color .15s ease;
+}
+.composer-pill:focus-within{border-color:var(--blue)}
+.composer-pill textarea{
+  flex:1;background:transparent;border:0;outline:none;color:var(--text);
+  font:inherit;resize:none;min-height:24px;max-height:130px;padding:8px 4px;
+}
+.send-btn{
+  width:40px;height:40px;border-radius:99px;border:0;
+  background:var(--grad);color:#fff;font-size:18px;font-weight:700;
+  cursor:pointer;display:grid;place-items:center;flex-shrink:0;
+}
+.send-btn:hover{filter:brightness(1.1)}
+.helper-row{display:flex;justify-content:space-between;align-items:center;padding:6px 8px 0;font-size:11px;color:var(--muted)}
+.link-btn{background:none;border:0;color:var(--muted);font:inherit;font-weight:600;cursor:pointer}
+.link-btn:hover{color:var(--text)}
+.section-h h2{margin:6px 0 3px;font-size:22px;letter-spacing:-.02em}
+.section-h p{margin:0 0 14px;font-size:13px;color:var(--muted)}
+.card{
+  background:var(--surface);border:1px solid var(--border);
+  border-radius:18px;padding:16px;margin-bottom:12px;
+}
+.card.trust{background:#111d2e}
+.card-title{font-size:15px;font-weight:700;margin-bottom:4px}
+.card-sub{font-size:12.5px;color:var(--muted);margin-bottom:10px}
+.field{
+  width:100%;background:var(--surface2);border:1px solid var(--border);
+  border-radius:14px;padding:11px 13px;color:var(--text);font:inherit;font-size:14px;outline:none;
+}
+.field:focus{border-color:var(--blue)}
+.btn-primary{
+  border:0;border-radius:14px;padding:11px 16px;
+  background:var(--grad);color:#fff;font:inherit;font-size:13.5px;font-weight:650;cursor:pointer;
+}
+.btn-pill{
+  border:1px solid var(--border);background:var(--surface2);color:var(--text);
+  border-radius:999px;padding:7px 14px;font:inherit;font-size:12.5px;font-weight:600;cursor:pointer;
+}
+.btn-pill.danger{background:#2a1a21;border-color:#472630;color:var(--danger)}
+.row-between{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.nav{
+  display:flex;gap:6px;padding:8px 10px 10px;
+  background:var(--nav);border-top:1px solid #1d2638;
+}
+.nav button{
+  flex:1;border:0;background:transparent;color:var(--muted);
+  border-radius:14px;padding:8px 6px;font:inherit;cursor:pointer;
+  display:flex;flex-direction:column;align-items:center;gap:2px;transition:.15s ease;
+}
+.nav button span:first-child{font-size:16px}
+.nav button span:last-child{font-size:11px;font-weight:600}
+.nav button.active{background:#1e2942;color:var(--text)}
+.nav button.active span:first-child{color:var(--cyan)}
+.overlay{position:fixed;inset:0;background:#000a;display:none;place-items:center;padding:16px;z-index:20;backdrop-filter:blur(4px)}
+.overlay.open{display:grid}
+.dialog{
+  width:min(460px,100%);background:var(--surface);border:1px solid var(--border);
+  border-radius:20px;padding:20px;box-shadow:0 24px 70px #000b;
+}
+.dialog h3{margin:0 0 14px;font-size:18px}
+.dialog label{display:block;font-size:12px;font-weight:600;color:var(--muted);margin:12px 0 5px}
+.dialog textarea{min-height:92px;resize:vertical}
+.actions{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
 </style>
 </head>
 <body>
 <main class="app">
-  <header class="top">
-    <div class="brand">JARVIS</div>
-    <button class="btn" data-edit="memory">Memory</button>
-    <button class="btn" data-edit="skills">Skills</button>
-    <button class="btn" id="settings">⚙</button>
+  <header class="topbar">
+    <div class="orb">✦</div>
+    <div class="brand-col">
+      <div class="brand-row">
+        <div class="brand">JARVIS</div>
+        <span class="badge">AGENT</span>
+      </div>
+      <div class="status"><span class="dot"></span><span>Ready · Preview Web</span></div>
+    </div>
+    <button class="icon-btn" id="memoryBtn" title="Memory & Persona">✦</button>
+    <button class="icon-btn" id="settingsBtn" title="Settings">⚙</button>
   </header>
-  <div class="status">Preview web · percakapan demo tersimpan di browser</div>
-  <section class="feed" id="feed" aria-live="polite"></section>
-  <form class="composer" id="form">
-    <textarea id="prompt" rows="1" placeholder="Tanya JARVIS…" aria-label="Pesan"></textarea>
-    <button class="btn send">Kirim</button>
-  </form>
-</main>
-<div class="overlay" id="overlay">
-  <div class="close" data-close></div>
-  <section class="dialog" role="dialog" aria-modal="true">
-    <h2 id="dialogTitle"></h2>
-    <div id="fields"></div>
-    <p class="note" id="note"></p>
-    <div class="actions">
-      <button class="btn" data-close>Batal</button>
-      <button class="btn send" id="save">Simpan</button>
+
+  <section class="content" id="scrollArea">
+    <!-- Chat -->
+    <div class="pane active" id="pane-chat">
+      <div class="hero" id="emptyHero">
+        <div class="orb lg">✦</div>
+        <h1>Good to see you.</h1>
+        <p>Ask JARVIS to research, plan, draft, or explore the web with your personal memory &amp; skills.</p>
+        <div class="sug-label">TRY ASKING</div>
+        <div class="chips">
+          <button class="chip" data-prompt="Rangkum tren AI terbaru minggu ini secara singkat dan jelas."><span>✦ &nbsp;Rangkum tren AI terbaru minggu ini</span><span>→</span></button>
+          <button class="chip" data-prompt="Bantu saya menyusun rencana riset proyek langkah demi langkah."><span>◎ &nbsp;Bantu susun rencana riset proyek</span><span>→</span></button>
+          <button class="chip" data-prompt="Buatkan template email profesional singkat untuk follow-up proyek."><span>⌘ &nbsp;Tulis email profesional singkat</span><span>→</span></button>
+          <button class="chip" data-prompt="Jelaskan cara kerja AI agent modern dengan bahasa sederhana."><span>● &nbsp;Jelaskan konsep yang rumit dengan mudah</span><span>→</span></button>
+        </div>
+      </div>
+      <div class="feed" id="feed"></div>
+    </div>
+
+    <!-- Browser -->
+    <div class="pane" id="pane-browser">
+      <div class="section-h">
+        <h2>Browser</h2>
+        <p>Integrated web browser available inside the Android app.</p>
+      </div>
+      <div class="card">
+        <div class="card-title">Live WebView Workspace</div>
+        <div class="card-sub">On Android, this space renders pages directly with back/forward controls and progress bar.</div>
+        <div style="display:flex;gap:8px">
+          <input class="field" id="browserUrl" value="https://www.google.com" placeholder="Search or enter URL…">
+          <button class="btn-primary" id="browserGo">Open</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Skills -->
+    <div class="pane" id="pane-skills">
+      <div class="section-h">
+        <h2>Skills</h2>
+        <p>Extend JARVIS with reusable workflows and local skill notes.</p>
+      </div>
+      <div class="card">
+        <div class="row-between">
+          <div>
+            <div class="card-title">Active skill instructions</div>
+            <div class="card-sub" id="skillPreview" style="margin:0">No active instructions yet.</div>
+          </div>
+          <button class="btn-pill" id="editSkillBtn">Edit</button>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-title">Install from GitHub</div>
+        <div class="card-sub">In the Android app, paste any public repo URL, ZIP archive, or raw .skill link.</div>
+        <input class="field" placeholder="https://github.com/owner/repo" disabled>
+      </div>
+    </div>
+
+    <!-- Connectors -->
+    <div class="pane" id="pane-connectors">
+      <div class="section-h">
+        <h2>Connectors</h2>
+        <p>Manage API endpoints and local integrations you trust.</p>
+      </div>
+      <div class="card trust">
+        <div class="card-title" style="color:var(--green);font-size:13px">● &nbsp;You're in control</div>
+        <div class="card-sub" style="margin:4px 0 0;color:var(--sub)">All connector tokens are stored locally on this device and can be revoked anytime.</div>
+      </div>
+      <button class="btn-primary" id="addConnBtn">+ Add connector</button>
+      <div id="connList" style="margin-top:14px"></div>
     </div>
   </section>
+
+  <div class="composer-wrap" id="composerWrap">
+    <form class="composer-pill" id="chatForm">
+      <textarea id="prompt" rows="1" placeholder="Ask JARVIS anything…" aria-label="Message"></textarea>
+      <button class="send-btn" type="submit" aria-label="Send">↑</button>
+    </form>
+    <div class="helper-row">
+      <span>Private &amp; stored on this device</span>
+      <button class="link-btn" id="clearBtn" type="button">Clear chat</button>
+    </div>
+  </div>
+
+  <nav class="nav">
+    <button class="active" data-tab="chat"><span>●</span><span>Chat</span></button>
+    <button data-tab="browser"><span>◎</span><span>Browser</span></button>
+    <button data-tab="skills"><span>✦</span><span>Skills</span></button>
+    <button data-tab="connectors"><span>⌘</span><span>Connect</span></button>
+  </nav>
+</main>
+
+<div class="overlay" id="overlay">
+  <div class="dialog" role="dialog" aria-modal="true">
+    <h3 id="modalTitle"></h3>
+    <div id="modalBody"></div>
+    <div class="actions">
+      <button class="btn-pill" id="modalCancel" type="button">Cancel</button>
+      <button class="btn-primary" id="modalSave" type="button">Save</button>
+    </div>
+  </div>
 </div>
+
 <script>
-const $=s=>document.querySelector(s),feed=$('#feed');let turns=[];
+const $=s=>document.querySelector(s),$$=s=>document.querySelectorAll(s);
+let turns=[];
 try{turns=JSON.parse(localStorage.getItem('jarvis-web-history')||'[]')}catch{}
-function draw(){
+function saveTurns(){localStorage.setItem('jarvis-web-history',JSON.stringify(turns.slice(-60)))}
+function renderChat(){
+  const feed=$('#feed'),hero=$('#emptyHero');
+  hero.style.display=turns.length?'none':'flex';
   feed.innerHTML='';
-  if(!turns.length){
-    const e=document.createElement('div');e.className='empty';
-    e.innerHTML='<b>JARVIS</b>Hai, ngabs. Mau riset apa hari ini?';feed.append(e);return
-  }
-  for(const t of turns){
-    const b=document.createElement('div');
-    b.className='bubble '+(t.role==='user'?'user':'assistant');
-    b.textContent=t.text;feed.append(b)
-  }
-  feed.scrollTop=feed.scrollHeight
+  turns.forEach(t=>{
+    const row=document.createElement('div');
+    row.className='msg-row '+(t.role==='user'?'user':'assistant');
+    if(t.role!=='user'){const o=document.createElement('div');o.className='orb sm';o.textContent='✦';row.append(o)}
+    const b=document.createElement('div');b.className='bubble';b.textContent=t.text;row.append(b);
+    feed.append(row);
+  });
+  $('#scrollArea').scrollTop=$('#scrollArea').scrollHeight;
 }
-function saveHistory(){localStorage.setItem('jarvis-web-history',JSON.stringify(turns.slice(-60)))}
-draw();
-$('#form').addEventListener('submit',e=>{
-  e.preventDefault();const field=$('#prompt'),text=field.value.trim();if(!text)return;
-  field.value='';turns.push({role:'user',text});
-  const memory=localStorage.getItem('jarvis-web-memory')||'';
-  const answer='Ini preview web JARVIS. UI, chat demo, memory, dan catatan skill bisa dicoba di sini. Untuk jawaban AI sungguhan, APK Android memakai API yang dikonfigurasi di aplikasi.'+(memory?'\n\nMemory tersimpan: '+memory:'');
-  turns.push({role:'assistant',text:answer});saveHistory();draw()
-});
-let activeKey='';
-function openDialog(title,items,note=''){
-  activeKey=title;$('#dialogTitle').textContent=title;
-  $('#fields').innerHTML=items;$('#note').textContent=note;
-  $('#overlay').style.display='grid'
+function send(text){
+  text=(text||'').trim();if(!text)return;
+  $('#prompt').value='';turns.push({role:'user',text});
+  const mem=localStorage.getItem('jarvis-web-memory')||'';
+  turns.push({role:'assistant',text:'Ini preview web UI JARVIS terbaru (terinspirasi Muse by Meta). Untuk streaming AI sungguhan, gunakan APK Android yang terhubung ke API pilihanmu.'+(mem?'\n\nMemory aktif: '+mem:'')});
+  saveTurns();renderChat();
 }
-function close(){$('#overlay').style.display='none'}
-document.querySelectorAll('[data-close]').forEach(x=>x.onclick=close);
-document.querySelectorAll('[data-edit]').forEach(b=>b.onclick=()=>{
-  const k=b.dataset.edit,t=k==='memory'?'Memory konteks':'Catatan skill lokal';
-  openDialog(t,`<label for="edit">${t}</label><textarea id="edit"></textarea>`);
-  $('#edit').value=localStorage.getItem('jarvis-web-'+k)||'';
-  $('#save').onclick=()=>{localStorage.setItem('jarvis-web-'+k,$('#edit').value);close()}
+$('#chatForm').onsubmit=e=>{e.preventDefault();send($('#prompt').value)};
+$('#prompt').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send($('#prompt').value)}});
+$$('.chip').forEach(c=>c.onclick=()=>send(c.dataset.prompt));
+$('#clearBtn').onclick=()=>{turns=[];saveTurns();renderChat()};
+
+$$('.nav button').forEach(btn=>btn.onclick=()=>{
+  const tab=btn.dataset.tab;
+  $$('.nav button').forEach(b=>b.classList.toggle('active',b===btn));
+  $$('.pane').forEach(p=>p.classList.toggle('active',p.id==='pane-'+tab));
+  $('#composerWrap').style.display=tab==='chat'?'block':'none';
+  if(tab==='skills')$('#skillPreview').textContent=localStorage.getItem('jarvis-web-skills')||'No active instructions yet.';
+  if(tab==='connectors')renderConnectors();
 });
-$('#settings').onclick=()=>{
-  openDialog('Pengaturan API','<label for="base">Base URL</label><input id="base"><label for="model">Model</label><input id="model"><label for="key">API key</label><input id="key" type="password">','Preview ini tidak mengirim permintaan API. Pengaturan disimpan lokal di browser.');
-  $('#base').value=localStorage.getItem('jarvis-web-base')||'https://jarvisai.to/v1';
-  $('#model').value=localStorage.getItem('jarvis-web-model')||'gpt-6-astra';
-  $('#key').value=localStorage.getItem('jarvis-web-key')||'';
-  $('#save').onclick=()=>{for(const k of ['base','model','key'])localStorage.setItem('jarvis-web-'+k,$('#'+k).value);close()}
+$('#browserGo').onclick=()=>window.open($('#browserUrl').value,'_blank','noopener');
+
+function openModal(title,html,onSave){
+  $('#modalTitle').textContent=title;$('#modalBody').innerHTML=html;
+  $('#overlay').classList.add('open');
+  $('#modalSave').onclick=()=>{onSave();$('#overlay').classList.remove('open')};
+}
+$('#modalCancel').onclick=()=>$('#overlay').classList.remove('open');
+$('#overlay').onclick=e=>{if(e.target.id==='overlay')$('#overlay').classList.remove('open')};
+
+function openMemory(){
+  openModal('Memory & Persona',
+    '<label>Memory (facts &amp; context)</label><textarea class="field" id="mMem" placeholder="What should JARVIS remember?"></textarea>' +
+    '<label>Soul / skill instructions</label><textarea class="field" id="mSkill" placeholder="How should JARVIS respond?"></textarea>',
+    ()=>{
+      localStorage.setItem('jarvis-web-memory',$('#mMem').value.trim());
+      localStorage.setItem('jarvis-web-skills',$('#mSkill').value.trim());
+      $('#skillPreview').textContent=localStorage.getItem('jarvis-web-skills')||'No active instructions yet.';
+    });
+  $('#mMem').value=localStorage.getItem('jarvis-web-memory')||'';
+  $('#mSkill').value=localStorage.getItem('jarvis-web-skills')||'';
+}
+$('#memoryBtn').onclick=openMemory;
+$('#editSkillBtn').onclick=openMemory;
+$('#settingsBtn').onclick=()=>{
+  openModal('JARVIS API Settings',
+    '<label>Base URL</label><input class="field" id="sBase">' +
+    '<label>Model</label><input class="field" id="sModel">' +
+    '<label>API key (stored locally)</label><input class="field" id="sKey" type="password">',
+    ()=>{
+      localStorage.setItem('jarvis-web-base',$('#sBase').value.trim());
+      localStorage.setItem('jarvis-web-model',$('#sModel').value.trim());
+      localStorage.setItem('jarvis-web-key',$('#sKey').value.trim());
+    });
+  $('#sBase').value=localStorage.getItem('jarvis-web-base')||'https://jarvisai.to/v1';
+  $('#sModel').value=localStorage.getItem('jarvis-web-model')||'gpt-6-astra';
+  $('#sKey').value=localStorage.getItem('jarvis-web-key')||'';
 };
-$('#prompt').addEventListener('keydown',e=>{
-  if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();$('#form').requestSubmit()}
-});
+function getConns(){try{return JSON.parse(localStorage.getItem('jarvis-web-conns')||'[]')}catch{return[]}}
+function renderConnectors(){
+  const list=$('#connList'),arr=getConns();list.innerHTML='';
+  if(!arr.length){list.innerHTML='<div class="card"><div class="card-title">No connectors added</div><div class="card-sub" style="margin:0">Add custom API endpoints to expand what JARVIS can access.</div></div>';return}
+  arr.forEach((c,i)=>{
+    const el=document.createElement('div');el.className='card';
+    el.innerHTML=`<div class="row-between"><div><div class="card-title">${c.name}</div><div class="card-sub" style="margin:0">${c.base}</div><div style="font-size:11px;font-weight:700;margin-top:4px;color:${c.token?'var(--green)':'var(--amber)'}">● ${c.token?'Token stored locally':'No token saved'}</div></div><button class="btn-pill danger" data-rm="${i}">Revoke</button></div>`;
+    el.querySelector('[data-rm]').onclick=()=>{arr.splice(i,1);localStorage.setItem('jarvis-web-conns',JSON.stringify(arr));renderConnectors()};
+    list.append(el);
+  });
+}
+$('#addConnBtn').onclick=()=>{
+  openModal('Add connector',
+    '<label>Name</label><input class="field" id="cName" value="My connector">' +
+    '<label>Base URL</label><input class="field" id="cBase" value="https://">' +
+    '<label>Access token (optional)</label><input class="field" id="cTok" type="password">',
+    ()=>{
+      const arr=getConns();
+      arr.push({name:$('#cName').value.trim()||'Connector',base:$('#cBase').value.trim(),token:$('#cTok').value.trim()});
+      localStorage.setItem('jarvis-web-conns',JSON.stringify(arr));renderConnectors();
+    });
+};
+renderChat();
 </script>
 </body>
 </html>
