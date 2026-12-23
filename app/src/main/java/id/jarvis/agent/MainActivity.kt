@@ -10,13 +10,17 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.net.Uri
+import android.net.http.SslError
 import android.os.Bundle
 import android.text.InputType
 import android.text.TextUtils
+import android.text.method.LinkMovementMethod
 import android.view.Gravity
+import android.view.inputmethod.EditorInfo
 import android.view.View
 import android.view.animation.AccelerateDecelerateInterpolator
 import android.webkit.CookieManager
+import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
 import android.webkit.WebSettings
 import android.webkit.WebStorage
@@ -32,6 +36,15 @@ import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import io.noties.markwon.Markwon
+import io.noties.markwon.ext.strikethrough.StrikethroughPlugin
+import io.noties.markwon.ext.tables.TablePlugin
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import okhttp3.Call
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
@@ -41,6 +54,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.zip.ZipInputStream
@@ -48,7 +62,14 @@ import java.util.zip.ZipInputStream
 private enum class Tab { CHAT, ROUTER, AGENTS, BROWSER, SKILLS, CONTROL }
 
 class MainActivity : Activity() {
-    private val worker = Executors.newCachedThreadPool()
+    private val worker = Executors.newFixedThreadPool(4)
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val markwon: Markwon by lazy {
+        Markwon.builder(this)
+            .usePlugin(TablePlugin.create(this))
+            .usePlugin(StrikethroughPlugin.create())
+            .build()
+    }
     private val prefs by lazy { getSharedPreferences("jarvis", MODE_PRIVATE) }
 
     private val agents = mutableListOf<AgentProfile>()
@@ -72,10 +93,12 @@ class MainActivity : Activity() {
     private var sendBtnRef: TextView? = null
     private var isStreaming = false
     @Volatile private var cancelRequested = false
-    private val activeConnections = CopyOnWriteArrayList<HttpURLConnection>()
+    @Volatile private var lastStreamUiMs = 0L
+    private val healthCheckRunning = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val activeCalls = CopyOnWriteArrayList<Call>()
     private var activeWebView: WebView? = null
     private var selectedWebAgentId: String = ""
-    private val healthMap = mutableMapOf<String, AgentClient.HealthResult>()
+    private val healthMap = ConcurrentHashMap<String, AgentClient.HealthResult>()
 
     // Muse-inspired dark obsidian + electric blue/violet palette
     private val cBg = Color.parseColor("#0B0E14")
@@ -113,8 +136,24 @@ class MainActivity : Activity() {
         selectTab(Tab.CHAT)
     }
 
-    private fun currentAgent(): AgentProfile =
-        agents.firstOrNull { it.id == activeAgentId } ?: agents.first()
+    private fun currentAgent(): AgentProfile {
+        agents.firstOrNull { it.id == activeAgentId }?.let { return it }
+        agents.firstOrNull()?.let { return it }
+        val seeded = AgentStore.newPreset("astra6")
+        agents.add(seeded)
+        activeAgentId = seeded.id
+        return seeded
+    }
+
+    /** Renders assistant markdown natively (Markwon); user text stays plain. */
+    private fun renderAssistant(tv: TextView, markdown: String) {
+        try {
+            markwon.setMarkdown(tv, markdown)
+            tv.movementMethod = LinkMovementMethod.getInstance()
+        } catch (_: Exception) {
+            tv.text = markdown
+        }
+    }
 
     private fun loadActiveHistory() {
         turns.clear()
@@ -196,12 +235,15 @@ class MainActivity : Activity() {
         }
         orb.addView(glyph, FrameLayout.LayoutParams(-1, -1))
         if (pulse) {
-            ObjectAnimator.ofFloat(orb, View.ALPHA, 1f, 0.78f, 1f).apply {
+            val animator = ObjectAnimator.ofFloat(orb, View.ALPHA, 1f, 0.78f, 1f).apply {
                 duration = 2800L
                 repeatCount = ValueAnimator.INFINITE
                 interpolator = AccelerateDecelerateInterpolator()
-                start()
             }
+            orb.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+                override fun onViewAttachedToWindow(v: View) { animator.start() }
+                override fun onViewDetachedFromWindow(v: View) { animator.cancel() }
+            })
         }
         return orb to glyph
     }
@@ -234,6 +276,7 @@ class MainActivity : Activity() {
     private fun iconButton(icon: String, onClick: () -> Unit): TextView =
         label(icon, 16f, cSubtext, bold = false).apply {
             gravity = Gravity.CENTER
+            contentDescription = icon
             background = ripple(rounded(cSurface2, 12f, cBorder, 1f))
             isClickable = true
             isFocusable = true
@@ -254,7 +297,9 @@ class MainActivity : Activity() {
         background = rounded(cSurface2, 14f, cBorder, 1f)
         setPadding(dp(14), dp(11), dp(14), dp(11))
         if (secret) {
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD or
+                InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
         } else if (multiline) {
             minLines = 3
             maxLines = 6
@@ -379,6 +424,11 @@ class MainActivity : Activity() {
         navWrapper.addView(navRow)
         root.addView(navWrapper)
 
+        root.setOnApplyWindowInsetsListener { v, insets ->
+            val bars = insets.getInsets(android.view.WindowInsets.Type.systemBars())
+            v.setPadding(0, bars.top, 0, bars.bottom)
+            insets
+        }
         setContentView(root)
         refreshHeader()
     }
@@ -518,6 +568,15 @@ class MainActivity : Activity() {
             textSize = 15f
             background = null
             maxLines = 5
+            imeOptions = EditorInfo.IME_ACTION_SEND
+            setOnEditorActionListener { _, actionId, _ ->
+                if (actionId == EditorInfo.IME_ACTION_SEND) {
+                    if (!isStreaming) requestSendPrompt(text.toString())
+                    true
+                } else {
+                    false
+                }
+            }
             setPadding(dp(4), dp(8), dp(8), dp(8))
         }
         inputFieldRef = chatInput
@@ -678,7 +737,7 @@ class MainActivity : Activity() {
             col.addView(label(tag, 10.5f, cCyan, bold = true).apply { setPadding(dp(4), 0, 0, dp(2)) })
         }
 
-        val bubbleTv = label(message, 14.5f, if (isUser) Color.WHITE else cText).apply {
+        val bubbleTv = label(if (isUser) message else "", 14.5f, if (isUser) Color.WHITE else cText).apply {
             setPadding(dp(14), dp(11), dp(14), dp(11))
             setTextIsSelectable(true)
             background = if (isUser) {
@@ -687,6 +746,7 @@ class MainActivity : Activity() {
                 rounded(cSurface, 20f, cBorder, 1f)
             }
         }
+        if (!isUser) renderAssistant(bubbleTv, message)
         col.addView(bubbleTv, LinearLayout.LayoutParams(-2, -2))
         row.addView(col, LinearLayout.LayoutParams(-2, -2))
         area.addView(row)
@@ -707,11 +767,9 @@ class MainActivity : Activity() {
 
     private fun stopStreaming() {
         cancelRequested = true
-        val copy = activeConnections.toList()
-        activeConnections.clear()
-        worker.execute {
-            copy.forEach { try { it.disconnect() } catch (_: Exception) {} }
-        }
+        val copy = activeCalls.toList()
+        activeCalls.clear()
+        copy.forEach { try { it.cancel() } catch (_: Exception) {} }
         setStreamingUi(false)
         setStatus("Stopped", cAmber)
     }
@@ -719,6 +777,10 @@ class MainActivity : Activity() {
     private fun requestSendPrompt(raw: String) {
         val prompt = raw.trim()
         if (prompt.isEmpty()) return
+        if (isStreaming) {
+            Toast.makeText(this, "Tunggu jawaban selesai, atau tekan ■ untuk berhenti.", Toast.LENGTH_SHORT).show()
+            return
+        }
         val agent = currentAgent()
         if (agent.isWeb) {
             selectedWebAgentId = agent.id
@@ -729,10 +791,16 @@ class MainActivity : Activity() {
             openAgentEditor(agent, isNew = false)
             return
         }
+        val fallbackNames = agents.filter { !it.isWeb && it.id != agent.id && it.isConfigured && it.allowFallback }
+            .joinToString(", ") { it.name }
         if (agent.requireApproval) {
             AlertDialog.Builder(this)
                 .setTitle("Approve action · ${agent.name}")
-                .setMessage("Send this prompt to ${agent.model} at ${agent.baseUrl}?\n\n\"${prompt.take(180)}\"")
+                .setMessage(
+                    "Send this prompt to ${agent.model} at ${agent.baseUrl}?" +
+                        (if (fallbackNames.isNotBlank()) "\nFallback aktif (opt-in): $fallbackNames" else "\nTanpa fallback ke provider lain.") +
+                        "\n\n\"${prompt.take(180)}\""
+                )
                 .setPositiveButton("Approve & Send") { _, _ -> executeSend(agent, prompt) }
                 .setNegativeButton("Cancel", null)
                 .show()
@@ -750,19 +818,20 @@ class MainActivity : Activity() {
         cancelRequested = false
         setStreamingUi(true)
         setStatus("Routing · ${agent.model}", cViolet)
-        AgentStore.logActivity(prefs, agent.name, "chat.sent", "${agent.model}: ${prompt.take(90)}", "info")
+        AgentStore.logActivity(prefs, agent.name, "chat.sent", agent.model, "info")
 
         val responseTv = addBubble("assistant", "…", "${agent.name} · ${agent.model}")
         scrollToBottom()
         val historySnapshot = turns.toList()
 
         // Active agent first, then other configured API agents as automatic fallback
-        val chain = listOf(agent) + agents.filter { !it.isWeb && it.id != agent.id && it.isConfigured }
+        val chain = listOf(agent) + agents.filter { !it.isWeb && it.id != agent.id && it.isConfigured && it.allowFallback }
         val useRr = RouterStore.isRoundRobinEnabled(prefs)
         val useSaver = RouterStore.isTokenSaverEnabled(prefs)
 
-        worker.execute {
-            var usedConn: HttpURLConnection? = null
+        val originAgentId = agent.id
+        ioScope.launch {
+            var usedCall: Call? = null
             try {
                 val res = RouterStore.executeWithFallback(
                     prefs = prefs,
@@ -775,17 +844,21 @@ class MainActivity : Activity() {
                         runOnUiThread { setStatus(status, cViolet) }
                     },
                     onDelta = { used, partial ->
-                        runOnUiThread {
-                            if (used.id != agent.id) {
-                                setStatus("Fallback · ${used.name}", cAmber)
+                        val nowMs = System.currentTimeMillis()
+                        if (nowMs - lastStreamUiMs >= 80L) {
+                            lastStreamUiMs = nowMs
+                            runOnUiThread {
+                                if (used.id != agent.id) {
+                                    setStatus("Fallback · ${used.name}", cAmber)
+                                }
+                                responseTv.text = partial
+                                scrollToBottom()
                             }
-                            responseTv.text = partial
-                            scrollToBottom()
                         }
                     },
-                    onConnection = { conn ->
-                        usedConn = conn
-                        activeConnections.add(conn)
+                    onConnection = { call ->
+                        usedCall = call
+                        activeCalls.add(call)
                     },
                     isCancelled = { cancelRequested }
                 )
@@ -794,10 +867,9 @@ class MainActivity : Activity() {
                 } else {
                     "${res.usedAgent.name} · ${res.usedAgent.model}"
                 }
-                turns.add(ChatTurn("assistant", res.text, tag))
-                saveActiveHistory()
+                appendAssistantTurn(originAgentId, ChatTurn("assistant", res.text, tag))
                 runOnUiThread {
-                    responseTv.text = res.text
+                    renderAssistant(responseTv, res.text)
                     setStreamingUi(false)
                     refreshHeader()
                     scrollToBottom()
@@ -810,7 +882,21 @@ class MainActivity : Activity() {
                     if (cancelRequested) refreshHeader() else setStatus("Route error", cDanger)
                 }
             } finally {
-                usedConn?.let { activeConnections.remove(it) }
+                usedCall?.let { activeCalls.remove(it) }
+            }
+        }
+    }
+
+    /** Appends to the originating agent's history even if the user switched agents mid-stream. */
+    private fun appendAssistantTurn(originAgentId: String, turn: ChatTurn) {
+        runOnUiThread {
+            if (activeAgentId == originAgentId) {
+                turns.add(turn)
+                saveActiveHistory()
+            } else {
+                val history = AgentStore.loadHistory(prefs, originAgentId)
+                history.add(turn)
+                AgentStore.saveHistory(prefs, originAgentId, history)
             }
         }
     }
@@ -835,7 +921,7 @@ class MainActivity : Activity() {
             CheckBox(this).apply {
                 text = "${a.glyph} ${a.name} (${a.model})${if (!a.isConfigured) " — needs key" else ""}"
                 setTextColor(cText)
-                isChecked = idx < 2 && a.isConfigured
+                isChecked = a.isConfigured && apiAgents.filter { it.isConfigured }.indexOf(a) < 2
             }.also { box.addView(it) }
         }
         box.addView(space(10))
@@ -858,13 +944,27 @@ class MainActivity : Activity() {
                     return@setPositiveButton
                 }
                 if (activeTab != Tab.CHAT) selectTab(Tab.CHAT)
-                runParallelCompare(selected, prompt)
+                if (selected.any { it.requireApproval }) {
+                    AlertDialog.Builder(this)
+                        .setTitle("Approve compare")
+                        .setMessage("Kirim prompt ini ke: ${selected.joinToString(", ") { it.name }}?\n\n\"${prompt.take(180)}\"")
+                        .setPositiveButton("Approve & Run") { _, _ -> runParallelCompare(selected, prompt) }
+                        .setNegativeButton("Cancel", null)
+                        .show()
+                } else {
+                    runParallelCompare(selected, prompt)
+                }
             }
             .setNegativeButton("Cancel", null)
             .show()
     }
 
     private fun runParallelCompare(selected: List<AgentProfile>, prompt: String) {
+        if (isStreaming) {
+            Toast.makeText(this, "Tunggu jawaban selesai, atau tekan ■ untuk berhenti.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val originAgentId = currentAgent().id
         turns.add(ChatTurn("user", prompt, "Compare (${selected.size} agents)"))
         saveActiveHistory()
         redrawTranscript()
@@ -879,8 +979,8 @@ class MainActivity : Activity() {
         selected.forEach { target ->
             val tv = addBubble("assistant", "Running ${target.name}…", "${target.glyph} ${target.name} · ${target.model}")
             val singleHistory = listOf(ChatTurn("user", prompt))
-            worker.execute {
-                var usedConn: HttpURLConnection? = null
+            ioScope.launch {
+                var usedCall: Call? = null
                 try {
                     val result = AgentClient.callAgent(
                         target,
@@ -892,23 +992,22 @@ class MainActivity : Activity() {
                                     scrollToBottom()
                                 }
                             },
-                            onConnection = { conn ->
-                                usedConn = conn
-                                activeConnections.add(conn)
+                            onCall = { call ->
+                                usedCall = call
+                                activeCalls.add(call)
                             },
                             isCancelled = { cancelRequested }
                         )
                     )
-                    turns.add(ChatTurn("assistant", result, "${target.glyph} ${target.name} · ${target.model}"))
-                    saveActiveHistory()
+                    appendAssistantTurn(originAgentId, ChatTurn("assistant", result, "${target.glyph} ${target.name} · ${target.model}"))
                     AgentStore.logActivity(prefs, target.name, "compare.done", "${target.model} finished", "ok")
-                    runOnUiThread { tv.text = result }
+                    runOnUiThread { renderAssistant(tv, result) }
                 } catch (e: Exception) {
                     val msg = "Gagal (${target.name}): ${e.message ?: "error"}"
                     AgentStore.logActivity(prefs, target.name, "compare.error", msg.take(120), "error")
                     runOnUiThread { tv.text = msg }
                 } finally {
-                    usedConn?.let { activeConnections.remove(it) }
+                    usedCall?.let { activeCalls.remove(it) }
                     if (remaining.decrementAndGet() == 0) {
                         runOnUiThread {
                             setStreamingUi(false)
@@ -1082,6 +1181,13 @@ class MainActivity : Activity() {
             setTextColor(cSubtext)
             isChecked = agent.requireApproval
         }
+        val fallbackCheck = CheckBox(this).apply {
+            text = "Izinkan agent ini jadi fallback otomatis (chat bisa terkirim ke provider ini)"
+            setTextColor(cSubtext)
+            isChecked = agent.allowFallback
+        }
+        var memoryDraft = agent.memory
+        var soulDraft = agent.soul
 
         box.addView(label("Name", 12f, cMuted, bold = true)); box.addView(nameInput); box.addView(space(10))
         box.addView(label("Protocol", 12f, cMuted, bold = true)); box.addView(protoGroup); box.addView(space(10))
@@ -1090,6 +1196,7 @@ class MainActivity : Activity() {
         box.addView(label("API key (stored locally per profile)", 12f, cMuted, bold = true)); box.addView(keyInput); box.addView(space(8))
         box.addView(label("Web URL (for Web agents like Muse)", 12f, cMuted, bold = true)); box.addView(webInput); box.addView(space(10))
         box.addView(approvalCheck)
+        box.addView(fallbackCheck)
 
         AlertDialog.Builder(this)
             .setTitle(if (isNew) "New Agent Profile" else "Edit · ${agent.name}")
@@ -1100,6 +1207,15 @@ class MainActivity : Activity() {
                     rWeb.id -> "web"
                     else -> "responses"
                 }
+                val baseTrimmed = baseInput.text.toString().trim()
+                if (proto != "web" && baseTrimmed.isNotBlank() && !UrlPolicy.isAllowedApiBaseUrl(baseTrimmed)) {
+                    Toast.makeText(
+                        this,
+                        "Base URL harus HTTPS (HTTP hanya localhost/LAN) supaya API key aman.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    return@setPositiveButton
+                }
                 val updated = agent.copy(
                     name = nameInput.text.toString().trim().ifBlank { agent.name },
                     providerType = proto,
@@ -1107,7 +1223,10 @@ class MainActivity : Activity() {
                     model = modelInput.text.toString().trim(),
                     apiKey = keyInput.text.toString().trim(),
                     webUrl = webInput.text.toString().trim(),
-                    requireApproval = approvalCheck.isChecked
+                    requireApproval = approvalCheck.isChecked,
+                    allowFallback = fallbackCheck.isChecked,
+                    memory = memoryDraft,
+                    soul = soulDraft
                 )
                 if (isNew) {
                     agents.add(updated)
@@ -1122,7 +1241,13 @@ class MainActivity : Activity() {
                 if (activeTab == Tab.AGENTS) showAgents()
                 else if (activeTab == Tab.CHAT) showChat()
             }
-            .setNeutralButton("Memory") { _, _ -> openMemoryDialog(agent) }
+            .setNeutralButton("Memory") { _, _ ->
+                openMemoryDialog(agent.copy(memory = memoryDraft, soul = soulDraft)) { mem, soul ->
+                    memoryDraft = mem
+                    soulDraft = soul
+                    Toast.makeText(this, "Memory & soul ikut tersimpan saat Save.", Toast.LENGTH_SHORT).show()
+                }
+            }
             .setNegativeButton("Cancel", null)
             .show()
     }
@@ -1135,6 +1260,7 @@ class MainActivity : Activity() {
                 agents.removeAll { it.id == agent.id }
                 AgentStore.deleteHistory(prefs, agent.id)
                 AgentStore.saveAgents(prefs, agents)
+                if (agents.isEmpty()) agents.add(AgentStore.newPreset("astra6"))
                 if (activeAgentId == agent.id) {
                     activeAgentId = agents.first().id
                     AgentStore.setActiveId(prefs, activeAgentId)
@@ -1151,6 +1277,12 @@ class MainActivity : Activity() {
     // ─── BROWSER SPACE (WEB AGENTS) ──────────────────────────────────────────────
 
     private fun showBrowser() {
+        activeWebView?.apply {
+            stopLoading()
+            loadUrl("about:blank")
+            destroy()
+        }
+        activeWebView = null
         val screen = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12), dp(8), dp(12), dp(8))
@@ -1201,12 +1333,34 @@ class MainActivity : Activity() {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             settings.cacheMode = WebSettings.LOAD_DEFAULT
+            settings.allowFileAccess = false
+            settings.allowContentAccess = false
+            settings.javaScriptCanOpenWindowsAutomatically = false
+            settings.setSupportMultipleWindows(false)
+            settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            settings.safeBrowsingEnabled = true
+            setDownloadListener { _, _, _, _, _ ->
+                Toast.makeText(this@MainActivity, "Download dari WebView diblokir demi keamanan.", Toast.LENGTH_SHORT).show()
+            }
             webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(view: WebView?, request: android.webkit.WebResourceRequest?): Boolean {
+                    val scheme = request?.url?.scheme?.lowercase()
+                    // Only web pages may load; block file:, javascript:, intent:, data: etc.
+                    return scheme != "http" && scheme != "https"
+                }
+
+                override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) {
+                    handler?.cancel()
+                    Toast.makeText(this@MainActivity, "Sertifikat SSL tidak valid, halaman diblokir.", Toast.LENGTH_LONG).show()
+                }
+
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
                     if (!url.isNullOrBlank()) {
                         address.setText(url)
-                        prefs.edit().putString("last_url", url).apply()
+                        // Never persist query/fragment: they can carry login tokens.
+                        val safeUrl = url.substringBefore('?').substringBefore('#')
+                        prefs.edit().putString("last_url", safeUrl).apply()
                     }
                     progress.visibility = View.GONE
                 }
@@ -1258,18 +1412,33 @@ class MainActivity : Activity() {
     }
 
     private fun clearWebSession(profileName: String) {
-        CookieManager.getInstance().removeAllCookies(null)
-        CookieManager.getInstance().flush()
-        WebStorage.getInstance().deleteAllData()
-        activeWebView?.clearCache(true)
-        AgentStore.logActivity(prefs, profileName, "session.cleared", "Cookies & WebStorage cleared", "info")
-        Toast.makeText(this, "Web session cleared. Safe to sign in to another account.", Toast.LENGTH_LONG).show()
-        activeWebView?.reload()
+        activeWebView?.stopLoading()
+        CookieManager.getInstance().removeAllCookies {
+            CookieManager.getInstance().flush()
+            WebStorage.getInstance().deleteAllData()
+            runOnUiThread {
+                activeWebView?.apply {
+                    clearCache(true)
+                    clearHistory()
+                    clearFormData()
+                    reload()
+                }
+                AgentStore.logActivity(prefs, profileName, "session.cleared", "Cookies & WebStorage cleared", "info")
+                Toast.makeText(this, "Web session cleared. Safe to sign in to another account.", Toast.LENGTH_LONG).show()
+            }
+        }
     }
 
     private fun loadBrowserUrl(raw: String, web: WebView) {
         var url = raw.trim()
         if (url.isEmpty()) return
+        val lower = url.lowercase()
+        if (lower.startsWith("javascript:") || lower.startsWith("file:") ||
+            lower.startsWith("data:") || lower.startsWith("intent:") || lower.startsWith("content:")
+        ) {
+            Toast.makeText(this, "Skema URL itu diblokir demi keamanan.", Toast.LENGTH_SHORT).show()
+            return
+        }
         if (!url.startsWith("http://") && !url.startsWith("https://")) {
             url = if (url.contains(".") && !url.contains(" ")) "https://$url"
             else "https://www.google.com/search?q=" + Uri.encode(url)
@@ -1285,7 +1454,7 @@ class MainActivity : Activity() {
         val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val a = currentAgent()
 
-        body.addView(sectionHeader("Skills", "Per-agent Soul instructions & installable GitHub SKILL.md packages."))
+        body.addView(sectionHeader("Skills", "Eksperimental: paket SKILL.md tersimpan lokal, belum otomatis masuk ke prompt agent."))
 
         val soulCard = card()
         val head = LinearLayout(this).apply {
@@ -1358,51 +1527,93 @@ class MainActivity : Activity() {
         if (url.matches(Regex("https://github\\.com/[^/]+/[^/]+/?"))) {
             url = url.trimEnd('/') + "/archive/refs/heads/main.zip"
         }
+        if (!url.startsWith("https://")) {
+            Toast.makeText(this, "Skill hanya boleh diunduh lewat HTTPS.", Toast.LENGTH_LONG).show()
+            return
+        }
         val finalUrl = url
         Toast.makeText(this, "Downloading skill…", Toast.LENGTH_SHORT).show()
-        worker.execute {
+        ioScope.launch {
             try {
                 val conn = URL(finalUrl).openConnection() as HttpURLConnection
                 conn.connectTimeout = 20000
                 conn.readTimeout = 60000
+                conn.instanceFollowRedirects = true
                 conn.setRequestProperty("User-Agent", "JARVIS-Android")
                 if (conn.responseCode !in 200..299) throw Exception("HTTP ${conn.responseCode}")
+                // Redirects must stay on HTTPS.
+                if (!conn.url.toString().startsWith("https://")) {
+                    throw Exception("Redirect ke non-HTTPS diblokir")
+                }
                 val folder = File(filesDir, "skills").apply { mkdirs() }
                 val safe = finalUrl
                     .substringAfter("github.com/")
                     .substringBefore("/archive")
                     .replace(Regex("[^A-Za-z0-9._-]"), "-")
+                    .trim('-', '.')
                     .ifBlank { "skill-${System.currentTimeMillis()}" }
+
+                val maxBytes = 20L * 1024 * 1024
+                fun copyCapped(input: java.io.InputStream, out: java.io.OutputStream): Long {
+                    val buffer = ByteArray(8192)
+                    var total = 0L
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        total += read
+                        if (total > maxBytes) throw Exception("Skill terlalu besar (>20MB), dibatalkan")
+                        out.write(buffer, 0, read)
+                    }
+                    return total
+                }
 
                 if (finalUrl.endsWith(".zip")) {
                     val zipFile = File(cacheDir, "$safe.zip")
-                    conn.inputStream.use { input -> FileOutputStream(zipFile).use { input.copyTo(it) } }
-                    val installDir = File(folder, safe).apply { mkdirs() }
+                    conn.inputStream.use { input -> FileOutputStream(zipFile).use { copyCapped(input, it) } }
+                    val installDir = File(folder, safe)
+                    if (installDir.exists()) installDir.deleteRecursively()
+                    installDir.mkdirs()
+                    val installRoot = installDir.canonicalPath
+                    var entries = 0
+                    var extractedBytes = 0L
                     ZipInputStream(zipFile.inputStream()).use { zip ->
                         var entry = zip.nextEntry
                         while (entry != null) {
-                            val clean = entry.name.replace("..", "").trimStart('/')
-                            val out = File(installDir, clean)
-                            if (entry.isDirectory) out.mkdirs() else {
-                                out.parentFile?.mkdirs()
-                                FileOutputStream(out).use { zip.copyTo(it) }
+                            entries++
+                            if (entries > 2_000) throw Exception("ZIP berisi terlalu banyak file")
+                            // Zip-Slip guard: every entry must stay inside installDir.
+                            val out = File(installDir, entry.name)
+                            if (!out.canonicalPath.startsWith(installRoot + File.separator) &&
+                                out.canonicalPath != installRoot
+                            ) {
+                                throw Exception("Entri ZIP berbahaya diblokir: ${entry.name}")
                             }
+                            if (entry.isDirectory) {
+                                out.mkdirs()
+                            } else {
+                                out.parentFile?.mkdirs()
+                                FileOutputStream(out).use { extractedBytes += copyCapped(zip, it) }
+                                if (extractedBytes > maxBytes) throw Exception("Hasil ekstrak >20MB, dibatalkan")
+                            }
+                            zip.closeEntry()
                             entry = zip.nextEntry
                         }
                     }
                     zipFile.delete()
                 } else {
-                    conn.inputStream.use { input -> FileOutputStream(File(folder, "$safe.skill")).use { input.copyTo(it) } }
+                    conn.inputStream.use { input ->
+                        FileOutputStream(File(folder, "$safe.skill")).use { copyCapped(input, it) }
+                    }
                 }
                 AgentStore.logActivity(prefs, "Skills", "skill.install", safe, "ok")
                 runOnUiThread {
-                    Toast.makeText(this, "Skill installed", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this@MainActivity, "Skill installed", Toast.LENGTH_LONG).show()
                     if (activeTab == Tab.SKILLS) showSkills()
                 }
             } catch (e: Exception) {
                 AgentStore.logActivity(prefs, "Skills", "skill.error", e.message.orEmpty().take(120), "error")
                 runOnUiThread {
-                    Toast.makeText(this, "Failed: ${e.message}", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this@MainActivity, "Failed: ${e.message}", Toast.LENGTH_LONG).show()
                 }
             }
         }
@@ -1414,7 +1625,7 @@ class MainActivity : Activity() {
         val scroll = baseScroll()
         val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
-        body.addView(sectionHeader("Control", "Activity log, API connectors, and open-source agent integrations."))
+        body.addView(sectionHeader("Control", "Activity log & connector tersimpan (belum terhubung ke pemanggilan API)."))
 
         // Open-source ecosystem guide card
         val ossCard = card(14, Color.parseColor("#111D2E")).apply {
@@ -1568,7 +1779,7 @@ class MainActivity : Activity() {
 
     // ─── MEMORY & SOUL DIALOG (PER-AGENT ISOLATED) ───────────────────────────────
 
-    private fun openMemoryDialog(agent: AgentProfile) {
+    private fun openMemoryDialog(agent: AgentProfile, onSaveDraft: ((String, String) -> Unit)? = null) {
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(12), dp(20), dp(4))
@@ -1588,6 +1799,10 @@ class MainActivity : Activity() {
             .setTitle("${agent.glyph} ${agent.name} · Memory & Soul")
             .setView(box)
             .setPositiveButton("Save") { _, _ ->
+                if (onSaveDraft != null) {
+                    onSaveDraft(memoryInput.text.toString().trim(), soulInput.text.toString().trim())
+                    return@setPositiveButton
+                }
                 val updated = agent.copy(
                     memory = memoryInput.text.toString().trim(),
                     soul = soulInput.text.toString().trim()
@@ -1792,6 +2007,10 @@ class MainActivity : Activity() {
     }
 
     private fun checkAllAgentsHealth() {
+        if (!healthCheckRunning.compareAndSet(false, true)) {
+            Toast.makeText(this, "Health check masih berjalan…", Toast.LENGTH_SHORT).show()
+            return
+        }
         setStatus("Checking ${agents.size} agents…", cViolet)
         val remaining = java.util.concurrent.atomic.AtomicInteger(agents.size)
         val online = java.util.concurrent.atomic.AtomicInteger(0)
@@ -1801,6 +2020,7 @@ class MainActivity : Activity() {
                 healthMap[agent.id] = res
                 if (res.ok) online.incrementAndGet()
                 if (remaining.decrementAndGet() == 0) {
+                    healthCheckRunning.set(false)
                     val okCount = online.get()
                     AgentStore.logActivity(prefs, "9Router", "health.all", "$okCount / ${agents.size} online", if (okCount > 0) "ok" else "info")
                     runOnUiThread {
@@ -1822,11 +2042,30 @@ class MainActivity : Activity() {
         view.animate().alpha(1f).setDuration(160L).start()
     }
 
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        val web = activeWebView
+        if (activeTab == Tab.BROWSER && web != null && web.canGoBack()) {
+            web.goBack()
+        } else if (activeTab != Tab.CHAT) {
+            selectTab(Tab.CHAT)
+        } else {
+            @Suppress("DEPRECATION")
+            super.onBackPressed()
+        }
+    }
+
     override fun onDestroy() {
         cancelRequested = true
-        activeConnections.forEach { try { it.disconnect() } catch (_: Exception) {} }
-        activeConnections.clear()
-        activeWebView?.destroy()
+        activeCalls.forEach { try { it.cancel() } catch (_: Exception) {} }
+        activeCalls.clear()
+        ioScope.cancel()
+        activeWebView?.apply {
+            stopLoading()
+            loadUrl("about:blank")
+            destroy()
+        }
+        activeWebView = null
         worker.shutdownNow()
         super.onDestroy()
     }
