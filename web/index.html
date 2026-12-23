@@ -300,6 +300,7 @@ body{
 
 <script>
 const $=s=>document.querySelector(s),$$=s=>document.querySelectorAll(s);
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let turns=[];
 try{turns=JSON.parse(localStorage.getItem('jarvis-web-history')||'[]')}catch{}
 function saveTurns(){localStorage.setItem('jarvis-web-history',JSON.stringify(turns.slice(-60)))}
@@ -336,7 +337,7 @@ $$('.nav button').forEach(btn=>btn.onclick=()=>{
   if(tab==='skills')$('#skillPreview').textContent=localStorage.getItem('jarvis-web-skills')||'No active instructions yet.';
   if(tab==='connectors')renderConnectors();
 });
-$('#browserGo').onclick=()=>window.open($('#browserUrl').value,'_blank','noopener');
+$('#browserGo').onclick=()=>{let u=$('#browserUrl').value.trim();if(!/^https?:\/\//i.test(u))u='https://'+u;window.open(u,'_blank','noopener,noreferrer')};
 
 function openModal(title,html,onSave){
   $('#modalTitle').textContent=title;$('#modalBody').innerHTML=html;
@@ -364,15 +365,15 @@ $('#settingsBtn').onclick=()=>{
   openModal('JARVIS API Settings',
     '<label>Base URL</label><input class="field" id="sBase">' +
     '<label>Model</label><input class="field" id="sModel">' +
-    '<label>API key (stored locally)</label><input class="field" id="sKey" type="password">',
+    '<label>API key (session only, cleared when tab closes)</label><input class="field" id="sKey" type="password">',
     ()=>{
       localStorage.setItem('jarvis-web-base',$('#sBase').value.trim());
       localStorage.setItem('jarvis-web-model',$('#sModel').value.trim());
-      localStorage.setItem('jarvis-web-key',$('#sKey').value.trim());
+      sessionStorage.setItem('jarvis-web-key',$('#sKey').value.trim());localStorage.removeItem('jarvis-web-key');
     });
   $('#sBase').value=localStorage.getItem('jarvis-web-base')||'https://jarvisai.to/v1';
   $('#sModel').value=localStorage.getItem('jarvis-web-model')||'gpt-6-astra';
-  $('#sKey').value=localStorage.getItem('jarvis-web-key')||'';
+  $('#sKey').value=sessionStorage.getItem('jarvis-web-key')||'';localStorage.removeItem('jarvis-web-key');
 };
 function getConns(){try{return JSON.parse(localStorage.getItem('jarvis-web-conns')||'[]')}catch{return[]}}
 function renderConnectors(){
@@ -380,7 +381,7 @@ function renderConnectors(){
   if(!arr.length){list.innerHTML='<div class="card"><div class="card-title">No connectors added</div><div class="card-sub" style="margin:0">Add custom API endpoints to expand what JARVIS can access.</div></div>';return}
   arr.forEach((c,i)=>{
     const el=document.createElement('div');el.className='card';
-    el.innerHTML=`<div class="row-between"><div><div class="card-title">${c.name}</div><div class="card-sub" style="margin:0">${c.base}</div><div style="font-size:11px;font-weight:700;margin-top:4px;color:${c.token?'var(--green)':'var(--amber)'}">● ${c.token?'Token stored locally':'No token saved'}</div></div><button class="btn-pill danger" data-rm="${i}">Revoke</button></div>`;
+    el.innerHTML=`<div class="row-between"><div><div class="card-title">${esc(c.name)}</div><div class="card-sub" style="margin:0">${esc(c.base)}</div><div style="font-size:11px;font-weight:700;margin-top:4px;color:${c.token?'var(--green)':'var(--amber)'}">● ${c.token?'Token stored locally':'No token saved'}</div></div><button class="btn-pill danger" data-rm="${i}">Revoke</button></div>`;
     el.querySelector('[data-rm]').onclick=()=>{arr.splice(i,1);localStorage.setItem('jarvis-web-conns',JSON.stringify(arr));renderConnectors()};
     list.append(el);
   });
