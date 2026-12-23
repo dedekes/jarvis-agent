@@ -23,7 +23,9 @@ data class AgentProfile(
     val colorHex: String,
     val glyph: String,
     val requireApproval: Boolean = false,
-    val webUrl: String = ""
+    val webUrl: String = "",
+    /** Opt-in: may receive this chat as automatic fallback. Default off for isolation. */
+    val allowFallback: Boolean = false
 ) {
     val isWeb: Boolean get() = providerType == "web"
     val isConfigured: Boolean get() = if (isWeb) webUrl.isNotBlank() else apiKey.isNotBlank() && baseUrl.isNotBlank()
@@ -41,13 +43,14 @@ data class AgentProfile(
         .put("providerType", providerType)
         .put("baseUrl", baseUrl)
         .put("model", model)
-        .put("apiKey", apiKey)
+        .put("apiKey", SecretStore.encrypt(apiKey))
         .put("memory", memory)
         .put("soul", soul)
         .put("colorHex", colorHex)
         .put("glyph", glyph)
         .put("requireApproval", requireApproval)
         .put("webUrl", webUrl)
+        .put("allowFallback", allowFallback)
 
     companion object {
         fun fromJson(obj: JSONObject): AgentProfile = AgentProfile(
@@ -56,13 +59,14 @@ data class AgentProfile(
             providerType = obj.optString("providerType", "responses"),
             baseUrl = obj.optString("baseUrl", "https://jarvisai.to/v1"),
             model = obj.optString("model", "gpt-6-astra"),
-            apiKey = obj.optString("apiKey", ""),
+            apiKey = SecretStore.decrypt(obj.optString("apiKey", "")),
             memory = obj.optString("memory", ""),
             soul = obj.optString("soul", ""),
             colorHex = obj.optString("colorHex", "#6D5AF6"),
             glyph = obj.optString("glyph", "✦"),
             requireApproval = obj.optBoolean("requireApproval", false),
-            webUrl = obj.optString("webUrl", "")
+            webUrl = obj.optString("webUrl", ""),
+            allowFallback = obj.optBoolean("allowFallback", false)
         )
     }
 }
@@ -238,13 +242,24 @@ object AgentStore {
     }
 
     fun loadConnectors(prefs: SharedPreferences): JSONArray = try {
-        JSONArray(prefs.getString(KEY_CONNECTORS, "[]").orEmpty())
+        val arr = JSONArray(prefs.getString(KEY_CONNECTORS, "[]").orEmpty())
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            obj.put("token", SecretStore.decrypt(obj.optString("token", "")))
+        }
+        arr
     } catch (_: Exception) {
         JSONArray()
     }
 
     fun saveConnectors(prefs: SharedPreferences, arr: JSONArray) {
-        prefs.edit().putString(KEY_CONNECTORS, arr.toString()).apply()
+        // Encrypt tokens at rest; never mutate the caller's copy.
+        val copy = JSONArray(arr.toString())
+        for (i in 0 until copy.length()) {
+            val obj = copy.optJSONObject(i) ?: continue
+            obj.put("token", SecretStore.encrypt(obj.optString("token", "")))
+        }
+        prefs.edit().putString(KEY_CONNECTORS, copy.toString()).apply()
     }
 
     fun newPreset(kind: String): AgentProfile {
