@@ -16,38 +16,50 @@ import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
 import android.view.animation.AccelerateDecelerateInterpolator
+import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebSettings
+import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.RadioButton
+import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
-import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.zip.ZipInputStream
 
-private data class Turn(val role: String, val text: String)
-
-private enum class Tab { CHAT, BROWSER, SKILLS, CONNECTORS }
+private enum class Tab { CHAT, AGENTS, BROWSER, SKILLS, CONTROL }
 
 class MainActivity : Activity() {
-    private val worker = Executors.newSingleThreadExecutor()
-    private val turns = mutableListOf<Turn>()
+    private val worker = Executors.newCachedThreadPool()
     private val prefs by lazy { getSharedPreferences("jarvis", MODE_PRIVATE) }
 
+    private val agents = mutableListOf<AgentProfile>()
+    private var activeAgentId: String = ""
+    private val turns = mutableListOf<ChatTurn>()
+
     private lateinit var content: FrameLayout
-    private lateinit var navRow: LinearLayout
+    private lateinit var headerOrb: FrameLayout
+    private lateinit var headerOrbGlyph: TextView
+    private lateinit var headerTitle: TextView
+    private lateinit var headerBadge: TextView
     private lateinit var statusDot: View
     private lateinit var statusPillText: TextView
 
@@ -60,8 +72,9 @@ class MainActivity : Activity() {
     private var sendBtnRef: TextView? = null
     private var isStreaming = false
     @Volatile private var cancelRequested = false
-    @Volatile private var activeConnection: HttpURLConnection? = null
+    private val activeConnections = CopyOnWriteArrayList<HttpURLConnection>()
     private var activeWebView: WebView? = null
+    private var selectedWebAgentId: String = ""
 
     // Muse-inspired dark obsidian + electric blue/violet palette
     private val cBg = Color.parseColor("#0B0E14")
@@ -89,9 +102,32 @@ class MainActivity : Activity() {
         @Suppress("DEPRECATION")
         window.navigationBarColor = cNavBg
 
-        restoreHistory()
+        agents.clear()
+        agents.addAll(AgentStore.loadAgents(prefs))
+        activeAgentId = AgentStore.getActiveId(prefs, agents)
+        selectedWebAgentId = agents.firstOrNull { it.isWeb }?.id.orEmpty()
+        loadActiveHistory()
+
         buildShell()
         selectTab(Tab.CHAT)
+    }
+
+    private fun currentAgent(): AgentProfile =
+        agents.firstOrNull { it.id == activeAgentId } ?: agents.first()
+
+    private fun loadActiveHistory() {
+        turns.clear()
+        turns.addAll(AgentStore.loadHistory(prefs, currentAgent().id))
+    }
+
+    private fun saveActiveHistory() {
+        AgentStore.saveHistory(prefs, currentAgent().id, turns)
+    }
+
+    private fun parseHex(hex: String, fallback: Int = cViolet): Int = try {
+        Color.parseColor(hex)
+    } catch (_: Exception) {
+        fallback
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
@@ -142,12 +178,19 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun buildOrb(sizeDp: Int, textSizeSp: Float = 15f, pulse: Boolean = false): FrameLayout {
+    private fun buildOrb(
+        sizeDp: Int,
+        glyphChar: String = "✦",
+        color1: Int = cBlue,
+        color2: Int = cViolet,
+        textSizeSp: Float = 15f,
+        pulse: Boolean = false
+    ): Pair<FrameLayout, TextView> {
         val orb = FrameLayout(this).apply {
-            background = gradient(cBlue, cViolet, radiusDp = sizeDp / 2f)
+            background = gradient(color1, color2, radiusDp = sizeDp / 2f)
             elevation = dpf(if (pulse) 10f else 3f)
         }
-        val glyph = label("✦", textSizeSp, Color.WHITE, bold = true).apply {
+        val glyph = label(glyphChar, textSizeSp, Color.WHITE, bold = true).apply {
             gravity = Gravity.CENTER
         }
         orb.addView(glyph, FrameLayout.LayoutParams(-1, -1))
@@ -159,7 +202,7 @@ class MainActivity : Activity() {
                 start()
             }
         }
-        return orb
+        return orb to glyph
     }
 
     private fun pillButton(
@@ -168,9 +211,9 @@ class MainActivity : Activity() {
         textColor: Int = cText,
         borderColor: Int = cBorder,
         onClick: () -> Unit
-    ): TextView = label(title, 13f, textColor, bold = true).apply {
+    ): TextView = label(title, 12.5f, textColor, bold = true).apply {
         gravity = Gravity.CENTER
-        setPadding(dp(16), dp(10), dp(16), dp(10))
+        setPadding(dp(13), dp(8), dp(13), dp(8))
         background = ripple(rounded(bgColor, 999f, borderColor, if (borderColor == Color.TRANSPARENT) 0f else 1f))
         isClickable = true
         isFocusable = true
@@ -178,9 +221,9 @@ class MainActivity : Activity() {
     }
 
     private fun primaryButton(title: String, onClick: () -> Unit): TextView =
-        label(title, 14f, Color.WHITE, bold = true).apply {
+        label(title, 13.5f, Color.WHITE, bold = true).apply {
             gravity = Gravity.CENTER
-            setPadding(dp(18), dp(12), dp(18), dp(12))
+            setPadding(dp(16), dp(11), dp(16), dp(11))
             background = ripple(gradient(cUserBubbleStart, cUserBubbleEnd, 14f))
             isClickable = true
             isFocusable = true
@@ -208,7 +251,7 @@ class MainActivity : Activity() {
         setHintTextColor(cMuted)
         textSize = 14f
         background = rounded(cSurface2, 14f, cBorder, 1f)
-        setPadding(dp(14), dp(12), dp(14), dp(12))
+        setPadding(dp(14), dp(11), dp(14), dp(11))
         if (secret) {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
         } else if (multiline) {
@@ -221,7 +264,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun card(padDp: Int = 16, bg: Int = cSurface): LinearLayout = LinearLayout(this).apply {
+    private fun card(padDp: Int = 15, bg: Int = cSurface): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
         setPadding(dp(padDp), dp(padDp), dp(padDp), dp(padDp))
         background = rounded(bg, 18f, cBorder, 1f)
@@ -230,7 +273,7 @@ class MainActivity : Activity() {
     private fun baseScroll(): ScrollView = ScrollView(this).apply {
         isFillViewport = true
         clipToPadding = false
-        setPadding(dp(16), dp(4), dp(16), dp(16))
+        setPadding(dp(14), dp(4), dp(14), dp(16))
         isVerticalScrollBarEnabled = false
     }
 
@@ -244,11 +287,13 @@ class MainActivity : Activity() {
 
     private fun sectionHeader(title: String, subtitle: String): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
-        setPadding(dp(2), dp(8), dp(2), dp(14))
+        setPadding(dp(2), dp(8), dp(2), dp(12))
         addView(label(title, 22f, cText, bold = true))
-        addView(space(4))
+        addView(space(3))
         addView(label(subtitle, 13f, cMuted, bold = false))
     }
+
+    // ─── SHELL & NAVIGATION ──────────────────────────────────────────────────────
 
     private fun buildShell() {
         val root = LinearLayout(this).apply {
@@ -256,56 +301,58 @@ class MainActivity : Activity() {
             setBackgroundColor(cBg)
         }
 
-        // Top app bar
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(16), dp(12), dp(16), dp(10))
+            setPadding(dp(14), dp(11), dp(14), dp(10))
             setBackgroundColor(cBg)
         }
 
-        val orb = buildOrb(36, 15f, pulse = false)
-        topBar.addView(orb, LinearLayout.LayoutParams(dp(36), dp(36)).apply {
-            rightMargin = dp(11)
-        })
-
-        val brandCol = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
+        // Clickable active agent switcher cluster
+        val switcher = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(4), dp(3), dp(8), dp(3))
+            background = ripple(rounded(Color.TRANSPARENT, 14f))
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { openAgentSwitcher() }
         }
+
+        val (orb, glyph) = buildOrb(36, "✦", cBlue, cViolet, 15f, pulse = false)
+        headerOrb = orb
+        headerOrbGlyph = glyph
+        switcher.addView(orb, LinearLayout.LayoutParams(dp(36), dp(36)).apply { rightMargin = dp(10) })
+
+        val brandCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val titleRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        titleRow.addView(label("JARVIS", 17f, cText, bold = true))
-        val badge = label("AGENT", 9f, cCyan, bold = true).apply {
-            setPadding(dp(6), dp(2), dp(6), dp(2))
-            background = rounded(Color.parseColor("#17283D"), 6f)
+        headerTitle = label("JARVIS", 16f, cText, bold = true, maxLines = 1)
+        titleRow.addView(headerTitle)
+        headerBadge = label("▾", 12f, cMuted, bold = true).apply {
+            setPadding(dp(5), 0, 0, 0)
         }
-        titleRow.addView(badge, LinearLayout.LayoutParams(-2, -2).apply {
-            leftMargin = dp(7)
-        })
+        titleRow.addView(headerBadge)
         brandCol.addView(titleRow)
 
         val statusRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        statusDot = View(this).apply {
-            background = rounded(cGreen, 99f)
-        }
-        statusRow.addView(statusDot, LinearLayout.LayoutParams(dp(7), dp(7)).apply {
-            rightMargin = dp(6)
-        })
-        statusPillText = label("Ready · Private", 11f, cMuted, bold = false, maxLines = 1)
+        statusDot = View(this).apply { background = rounded(cGreen, 99f) }
+        statusRow.addView(statusDot, LinearLayout.LayoutParams(dp(7), dp(7)).apply { rightMargin = dp(6) })
+        statusPillText = label("Ready", 11f, cMuted, bold = false, maxLines = 1)
         statusRow.addView(statusPillText)
         brandCol.addView(statusRow)
 
-        topBar.addView(brandCol, LinearLayout.LayoutParams(0, -2, 1f))
+        switcher.addView(brandCol)
+        topBar.addView(switcher, LinearLayout.LayoutParams(0, -2, 1f))
 
-        topBar.addView(iconButton("✦") { openMemoryDialog() }, LinearLayout.LayoutParams(dp(38), dp(38)).apply {
-            rightMargin = dp(8)
-        })
-        topBar.addView(iconButton("⚙") { openSettingsDialog() }, LinearLayout.LayoutParams(dp(38), dp(38)))
+        topBar.addView(iconButton("⇄") { openCompareDialog() }, LinearLayout.LayoutParams(dp(36), dp(36)).apply { rightMargin = dp(7) })
+        topBar.addView(iconButton("✦") { openMemoryDialog(currentAgent()) }, LinearLayout.LayoutParams(dp(36), dp(36)).apply { rightMargin = dp(7) })
+        topBar.addView(iconButton("⚙") { openAgentEditor(currentAgent(), isNew = false) }, LinearLayout.LayoutParams(dp(36), dp(36)))
 
         root.addView(topBar)
         root.addView(divider(), LinearLayout.LayoutParams(-1, dp(1)))
@@ -313,47 +360,43 @@ class MainActivity : Activity() {
         content = FrameLayout(this)
         root.addView(content, LinearLayout.LayoutParams(-1, 0, 1f))
 
-        // Bottom floating-style navigation dock
-        val navContainer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(cNavBg)
-            setPadding(dp(10), dp(8), dp(10), dp(10))
-        }
-        val topBorder = View(this).apply { setBackgroundColor(Color.parseColor("#1D2638")) }
+        // Bottom 5-tab navigation dock
         val navWrapper = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        navWrapper.addView(topBorder, LinearLayout.LayoutParams(-1, dp(1)))
+        navWrapper.addView(View(this).apply { setBackgroundColor(Color.parseColor("#1D2638")) }, LinearLayout.LayoutParams(-1, dp(1)))
 
-        navRow = LinearLayout(this).apply {
+        val navRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
+            setBackgroundColor(cNavBg)
+            setPadding(dp(6), dp(7), dp(6), dp(9))
         }
         navRow.addView(createNavItem(Tab.CHAT, "●", "Chat"))
+        navRow.addView(createNavItem(Tab.AGENTS, "◈", "Agents"))
         navRow.addView(createNavItem(Tab.BROWSER, "◎", "Browser"))
         navRow.addView(createNavItem(Tab.SKILLS, "✦", "Skills"))
-        navRow.addView(createNavItem(Tab.CONNECTORS, "⌘", "Connect"))
-        navContainer.addView(navRow)
-        navWrapper.addView(navContainer)
+        navRow.addView(createNavItem(Tab.CONTROL, "⌘", "Control"))
+        navWrapper.addView(navRow)
         root.addView(navWrapper)
 
         setContentView(root)
-        updateStatusIdle()
+        refreshHeader()
     }
 
     private fun createNavItem(tab: Tab, icon: String, title: String): LinearLayout {
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setPadding(dp(6), dp(8), dp(6), dp(8))
+            setPadding(dp(4), dp(7), dp(4), dp(7))
             isClickable = true
             isFocusable = true
             setOnClickListener { selectTab(tab) }
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply {
-                leftMargin = dp(3)
-                rightMargin = dp(3)
+                leftMargin = dp(2)
+                rightMargin = dp(2)
             }
         }
-        val iconTv = label(icon, 16f, cMuted, bold = false).apply { gravity = Gravity.CENTER }
-        val titleTv = label(title, 11f, cMuted, bold = true).apply { gravity = Gravity.CENTER }
+        val iconTv = label(icon, 15f, cMuted, bold = false).apply { gravity = Gravity.CENTER }
+        val titleTv = label(title, 10.5f, cMuted, bold = true).apply { gravity = Gravity.CENTER }
         box.addView(iconTv)
         box.addView(titleTv)
         navItems[tab] = Triple(box, iconTv, titleTv)
@@ -365,18 +408,33 @@ class MainActivity : Activity() {
         navItems.forEach { (t, triple) ->
             val (box, iconTv, titleTv) = triple
             val active = (t == tab)
-            box.background = ripple(rounded(if (active) cActiveTabBg else Color.TRANSPARENT, 14f))
+            box.background = ripple(rounded(if (active) cActiveTabBg else Color.TRANSPARENT, 13f))
             iconTv.setTextColor(if (active) cCyan else cMuted)
             titleTv.setTextColor(if (active) cText else cMuted)
         }
         if (tab != Tab.BROWSER) {
             activeWebView?.stopLoading()
         }
+        refreshHeader()
         when (tab) {
             Tab.CHAT -> showChat()
+            Tab.AGENTS -> showAgents()
             Tab.BROWSER -> showBrowser()
             Tab.SKILLS -> showSkills()
-            Tab.CONNECTORS -> showConnectors()
+            Tab.CONTROL -> showControl()
+        }
+    }
+
+    private fun refreshHeader() {
+        val a = currentAgent()
+        val accent = parseHex(a.colorHex, cViolet)
+        headerOrb.background = gradient(accent, cBlue, radiusDp = 18f)
+        headerOrbGlyph.text = a.glyph.ifBlank { "✦" }
+        headerTitle.text = a.name
+        when {
+            a.isWeb -> setStatus("Web Space · isolated profile", cAmber)
+            a.isConfigured -> setStatus("${a.model} · Ready", cGreen)
+            else -> setStatus("Add API key for ${a.name}", cAmber)
         }
     }
 
@@ -385,14 +443,38 @@ class MainActivity : Activity() {
         statusPillText.text = text
     }
 
-    private fun updateStatusIdle() {
-        val hasKey = prefs.getString("key", "").orEmpty().isNotBlank()
-        val model = prefs.getString("model", "gpt-6-astra").orEmpty().ifBlank { "gpt-6-astra" }
-        if (hasKey) {
-            setStatus("Ready · $model", cGreen)
-        } else {
-            setStatus("Setup API key to start", cAmber)
+    private fun switchToAgent(agent: AgentProfile, openTargetTab: Boolean = true) {
+        if (isStreaming) stopStreaming()
+        activeAgentId = agent.id
+        AgentStore.setActiveId(prefs, agent.id)
+        loadActiveHistory()
+        if (agent.isWeb) selectedWebAgentId = agent.id
+        AgentStore.logActivity(prefs, agent.name, "agent.switch", "${agent.protocolLabel()} · ${agent.model.ifBlank { agent.webUrl }}", "info")
+        refreshHeader()
+        if (openTargetTab) {
+            selectTab(if (agent.isWeb) Tab.BROWSER else Tab.CHAT)
+        } else if (activeTab == Tab.CHAT) {
+            redrawTranscript()
+        } else if (activeTab == Tab.AGENTS) {
+            showAgents()
         }
+    }
+
+    private fun openAgentSwitcher() {
+        val labels = agents.map { a ->
+            val mark = if (a.id == activeAgentId) "● " else "○ "
+            val detail = if (a.isWeb) "Web" else a.model.ifBlank { a.protocolLabel() }
+            "$mark${a.glyph} ${a.name}  ($detail)"
+        }.toTypedArray()
+
+        AlertDialog.Builder(this)
+            .setTitle("Switch AI Agent")
+            .setItems(labels) { _, which ->
+                switchToAgent(agents[which], openTargetTab = true)
+            }
+            .setNeutralButton("+ Add Agent") { _, _ -> openAddPresetDialog() }
+            .setNegativeButton("Close", null)
+            .show()
     }
 
     // ─── CHAT SPACE ──────────────────────────────────────────────────────────────
@@ -404,11 +486,9 @@ class MainActivity : Activity() {
         chatScroll = scroll
         val body = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, dp(6), 0, dp(6))
+            setPadding(0, dp(4), 0, dp(6))
         }
-        val list = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         transcript = list
         body.addView(list)
         scroll.addView(body)
@@ -429,7 +509,8 @@ class MainActivity : Activity() {
         }
 
         val chatInput = EditText(this).apply {
-            hint = "Ask JARVIS anything…"
+            val a = currentAgent()
+            hint = if (a.isWeb) "Switch to API agent to chat…" else "Ask ${a.name}…"
             setTextColor(cText)
             setHintTextColor(cMuted)
             textSize = 15f
@@ -446,7 +527,7 @@ class MainActivity : Activity() {
             isClickable = true
             isFocusable = true
             setOnClickListener {
-                if (isStreaming) stopStreaming() else sendPrompt(chatInput.text.toString())
+                if (isStreaming) stopStreaming() else requestSendPrompt(chatInput.text.toString())
             }
         }
         sendBtnRef = sendBtn
@@ -458,13 +539,14 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(6), dp(6), dp(6), 0)
         }
-        helperRow.addView(label("Private & stored on this device", 11f, cMuted, false), LinearLayout.LayoutParams(0, -2, 1f))
+        val a = currentAgent()
+        val isolationText = if (a.requireApproval) "Isolated · Approval ON" else "Isolated profile · ${a.protocolLabel()}"
+        helperRow.addView(label(isolationText, 11f, cMuted, false), LinearLayout.LayoutParams(0, -2, 1f))
         if (turns.isNotEmpty()) {
-            val clearBtn = label("Clear chat", 11f, cMuted, bold = true).apply {
+            helperRow.addView(label("Clear chat", 11f, cMuted, bold = true).apply {
                 setPadding(dp(8), dp(2), dp(4), dp(2))
                 setOnClickListener { confirmClearChat() }
-            }
-            helperRow.addView(clearBtn)
+            })
         }
         composerWrap.addView(helperRow)
 
@@ -480,107 +562,122 @@ class MainActivity : Activity() {
             area.addView(buildEmptyChatHero())
             return
         }
-        turns.takeLast(50).forEach { addBubble(it.role, it.text) }
+        turns.takeLast(60).forEach { addBubble(it.role, it.text, it.tag) }
         scrollToBottom()
     }
 
     private fun buildEmptyChatHero(): LinearLayout {
+        val a = currentAgent()
+        val accent = parseHex(a.colorHex, cViolet)
         val hero = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dp(8), dp(28), dp(8), dp(16))
+            setPadding(dp(8), dp(22), dp(8), dp(14))
         }
 
-        val orb = buildOrb(64, 26f, pulse = true)
-        hero.addView(orb, LinearLayout.LayoutParams(dp(64), dp(64)))
-        hero.addView(space(18))
+        val (orb, _) = buildOrb(62, a.glyph.ifBlank { "✦" }, accent, cBlue, 25f, pulse = true)
+        hero.addView(orb, LinearLayout.LayoutParams(dp(62), dp(62)))
+        hero.addView(space(14))
 
-        val title = label("Good to see you.", 26f, cText, bold = true).apply {
-            gravity = Gravity.CENTER
+        hero.addView(label(a.name, 24f, cText, bold = true).apply { gravity = Gravity.CENTER })
+        hero.addView(space(4))
+
+        val sub = if (a.isWeb) {
+            "This is a web-session agent. Open it in the Browser tab, or switch to an API agent."
+        } else {
+            "Isolated memory, soul, and chat history on this device. Switch or compare agents anytime."
         }
-        hero.addView(title)
-        hero.addView(space(6))
-
-        val subtitle = label(
-            "Ask JARVIS to research, plan, draft, or explore the web with your personal memory & skills.",
-            14f,
-            cMuted
-        ).apply {
+        hero.addView(label(sub, 13.5f, cMuted).apply {
             gravity = Gravity.CENTER
             setPadding(dp(14), 0, dp(14), 0)
-        }
-        hero.addView(subtitle)
-        hero.addView(space(22))
+        })
+        hero.addView(space(18))
 
-        val hasKey = prefs.getString("key", "").orEmpty().isNotBlank()
-        if (!hasKey) {
+        if (a.isWeb) {
+            hero.addView(primaryButton("Open ${a.name} in Browser") {
+                selectedWebAgentId = a.id
+                selectTab(Tab.BROWSER)
+            })
+            return hero
+        }
+
+        if (!a.isConfigured) {
             val setupCard = card(14, Color.parseColor("#181E2E")).apply {
-                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(18) }
+                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(16) }
             }
-            setupCard.addView(label("Connect your AI provider", 14f, cText, bold = true))
+            setupCard.addView(label("Connect ${a.name}", 14f, cText, bold = true))
             setupCard.addView(space(3))
-            setupCard.addView(label("Add your API base URL, model, and key to start chatting.", 12f, cMuted))
+            setupCard.addView(label("Add an API key for ${a.model} (${a.baseUrl}).", 12f, cMuted))
             setupCard.addView(space(10))
-            setupCard.addView(primaryButton("Configure API key") { openSettingsDialog() })
+            setupCard.addView(primaryButton("Configure API key") { openAgentEditor(a, isNew = false) })
             hero.addView(setupCard)
         }
 
-        val suggestionsTitle = label("TRY ASKING", 11f, cMuted, bold = true).apply {
-            setPadding(dp(4), 0, dp(4), dp(8))
+        // Quick action row: Compare Astra vs Sol + Switch Agents
+        val quickRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(14) }
         }
-        val sugWrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        sugWrap.addView(suggestionsTitle)
+        quickRow.addView(pillButton("⇄ Compare agents", bgColor = cSurface, borderColor = cBorder) { openCompareDialog() }, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(6) })
+        quickRow.addView(pillButton("◈ Manage agents", bgColor = cSurface, borderColor = cBorder) { selectTab(Tab.AGENTS) }, LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = dp(6) })
+        hero.addView(quickRow)
 
         val prompts = listOf(
-            "✦  Rangkum tren AI terbaru minggu ini" to "Rangkum tren AI terbaru minggu ini secara singkat dan jelas.",
-            "◎  Bantu susun rencana riset proyek" to "Bantu saya menyusun rencana riset proyek langkah demi langkah.",
-            "⌘  Tulis email profesional singkat" to "Buatkan template email profesional singkat untuk follow-up proyek.",
-            "●  Jelaskan konsep yang rumit dengan mudah" to "Jelaskan cara kerja AI agent modern dengan bahasa sederhana."
+            "✦  Rangkum tren AI agent terbaru" to "Rangkum tren AI agent terbaru secara singkat dan praktis.",
+            "☀  Susun rencana kerja hari ini" to "Bantu saya menyusun prioritas rencana kerja hari ini dalam 5 langkah.",
+            "⌘  Rancang arsitektur multi-agent" to "Rancang arsitektur multi-agent sederhana untuk riset dan coding.",
+            "◎  Tulis pesan follow-up profesional" to "Buatkan template pesan follow-up proyek yang singkat dan sopan."
         )
         prompts.forEach { (display, actual) ->
             val chip = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(14), dp(13), dp(14), dp(13))
+                setPadding(dp(14), dp(12), dp(14), dp(12))
                 background = ripple(rounded(cSurface, 16f, cBorder, 1f))
                 isClickable = true
                 isFocusable = true
-                setOnClickListener { sendPrompt(actual) }
-                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(9) }
+                setOnClickListener { requestSendPrompt(actual) }
+                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) }
             }
-            chip.addView(label(display, 13f, cSubtext, bold = false), LinearLayout.LayoutParams(0, -2, 1f))
+            chip.addView(label(display, 13f, cSubtext), LinearLayout.LayoutParams(0, -2, 1f))
             chip.addView(label("→", 14f, cMuted, bold = true))
-            sugWrap.addView(chip)
+            hero.addView(chip)
         }
-        hero.addView(sugWrap, LinearLayout.LayoutParams(-1, -2))
         return hero
     }
 
-    private fun addBubble(role: String, message: String): TextView {
+    private fun addBubble(role: String, message: String, tag: String = ""): TextView {
         val area = transcript ?: return TextView(this)
         val isUser = role == "user"
+        val a = currentAgent()
+        val accent = parseHex(a.colorHex, cViolet)
 
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = if (isUser) Gravity.END else Gravity.START
             setPadding(
-                if (isUser) dp(44) else 0,
+                if (isUser) dp(42) else 0,
                 dp(5),
-                if (isUser) 0 else dp(28),
+                if (isUser) 0 else dp(24),
                 dp(5)
             )
         }
 
         if (!isUser) {
-            val miniOrb = buildOrb(26, 11f, pulse = false)
+            val (miniOrb, _) = buildOrb(26, a.glyph.ifBlank { "✦" }, accent, cBlue, 11f, pulse = false)
             row.addView(miniOrb, LinearLayout.LayoutParams(dp(26), dp(26)).apply {
                 rightMargin = dp(8)
                 topMargin = dp(2)
             })
         }
 
-        val bubbleTv = label(message, 15f, if (isUser) Color.WHITE else cText).apply {
-            setPadding(dp(15), dp(11), dp(15), dp(11))
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        if (!isUser && tag.isNotBlank()) {
+            col.addView(label(tag, 10.5f, cCyan, bold = true).apply { setPadding(dp(4), 0, 0, dp(2)) })
+        }
+
+        val bubbleTv = label(message, 14.5f, if (isUser) Color.WHITE else cText).apply {
+            setPadding(dp(14), dp(11), dp(14), dp(11))
             setTextIsSelectable(true)
             background = if (isUser) {
                 gradient(cUserBubbleStart, cUserBubbleEnd, 20f)
@@ -588,7 +685,8 @@ class MainActivity : Activity() {
                 rounded(cSurface, 20f, cBorder, 1f)
             }
         }
-        row.addView(bubbleTv, LinearLayout.LayoutParams(-2, -2))
+        col.addView(bubbleTv, LinearLayout.LayoutParams(-2, -2))
+        row.addView(col, LinearLayout.LayoutParams(-2, -2))
         area.addView(row)
         return bubbleTv
     }
@@ -607,139 +705,473 @@ class MainActivity : Activity() {
 
     private fun stopStreaming() {
         cancelRequested = true
+        val copy = activeConnections.toList()
+        activeConnections.clear()
         worker.execute {
-            try { activeConnection?.disconnect() } catch (_: Exception) {}
+            copy.forEach { try { it.disconnect() } catch (_: Exception) {} }
         }
         setStreamingUi(false)
         setStatus("Stopped", cAmber)
     }
 
-    private fun sendPrompt(raw: String) {
+    private fun requestSendPrompt(raw: String) {
         val prompt = raw.trim()
         if (prompt.isEmpty()) return
-        val token = prefs.getString("key", "").orEmpty()
-        if (token.isBlank()) {
-            openSettingsDialog()
+        val agent = currentAgent()
+        if (agent.isWeb) {
+            selectedWebAgentId = agent.id
+            selectTab(Tab.BROWSER)
             return
         }
-        val model = prefs.getString("model", "gpt-6-astra").orEmpty().ifBlank { "gpt-6-astra" }
-        val base = prefs.getString("base", "https://jarvisai.to/v1").orEmpty().ifBlank { "https://jarvisai.to/v1" }.trimEnd('/')
+        if (!agent.isConfigured) {
+            openAgentEditor(agent, isNew = false)
+            return
+        }
+        if (agent.requireApproval) {
+            AlertDialog.Builder(this)
+                .setTitle("Approve action · ${agent.name}")
+                .setMessage("Send this prompt to ${agent.model} at ${agent.baseUrl}?\n\n\"${prompt.take(180)}\"")
+                .setPositiveButton("Approve & Send") { _, _ -> executeSend(agent, prompt) }
+                .setNegativeButton("Cancel", null)
+                .show()
+        } else {
+            executeSend(agent, prompt)
+        }
+    }
 
+    private fun executeSend(agent: AgentProfile, prompt: String) {
         inputFieldRef?.setText("")
-        turns.add(Turn("user", prompt))
-        saveHistory()
+        turns.add(ChatTurn("user", prompt))
+        saveActiveHistory()
         redrawTranscript()
 
         cancelRequested = false
         setStreamingUi(true)
-        setStatus("Thinking…", cViolet)
-        val responseTv = addBubble("assistant", "…")
+        setStatus("Thinking · ${agent.model}", cViolet)
+        AgentStore.logActivity(prefs, agent.name, "chat.sent", "${agent.model}: ${prompt.take(90)}", "info")
+
+        val responseTv = addBubble("assistant", "…", "${agent.name} · ${agent.model}")
         scrollToBottom()
+        val startMs = System.currentTimeMillis()
+        val historySnapshot = turns.toList()
 
         worker.execute {
+            var usedConn: HttpURLConnection? = null
             try {
-                val arr = JSONArray()
-                val memory = prefs.getString("memory", "").orEmpty()
-                val skills = prefs.getString("skills", "").orEmpty()
-                val systemPrompt = buildString {
-                    append("You are JARVIS, a concise, helpful, and honest Indonesian personal AI agent.")
-                    if (memory.isNotBlank()) append("\n\nUser memory:\n$memory")
-                    if (skills.isNotBlank()) append("\n\nActive skill notes:\n$skills")
-                }
-                arr.put(JSONObject().put("role", "system").put("content", systemPrompt))
-                turns.takeLast(24).forEach {
-                    arr.put(JSONObject().put("role", it.role).put("content", it.text))
-                }
-                val body = JSONObject()
-                    .put("model", model)
-                    .put("input", arr)
-                    .put("stream", true)
-
-                val conn = (URL("$base/responses").openConnection() as HttpURLConnection).apply {
-                    requestMethod = "POST"
-                    connectTimeout = 20000
-                    readTimeout = 90000
-                    doOutput = true
-                    setRequestProperty("Authorization", "Bearer $token")
-                    setRequestProperty("Content-Type", "application/json")
-                    setRequestProperty("Accept", "text/event-stream")
-                }
-                activeConnection = conn
-                conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
-
-                if (conn.responseCode !in 200..299) {
-                    val err = conn.errorStream?.bufferedReader()?.readText()?.take(400).orEmpty()
-                    throw Exception("HTTP ${conn.responseCode}: $err")
-                }
-
-                val answer = StringBuilder()
-                conn.inputStream.bufferedReader(Charsets.UTF_8).useLines { lines ->
-                    for (line in lines) {
-                        if (cancelRequested) break
-                        if (!line.startsWith("data:")) continue
-                        val payload = line.removePrefix("data:").trim()
-                        if (payload == "[DONE]") break
-                        try {
-                            val obj = JSONObject(payload)
-                            if (obj.optString("type") == "response.output_text.delta") {
-                                answer.append(obj.optString("delta"))
-                                val snapshot = answer.toString()
-                                runOnUiThread {
-                                    responseTv.text = snapshot
-                                    scrollToBottom()
-                                }
+                val result = AgentClient.callAgent(
+                    agent,
+                    historySnapshot,
+                    AgentClient.StreamCallbacks(
+                        onDelta = { partial ->
+                            runOnUiThread {
+                                responseTv.text = partial
+                                scrollToBottom()
                             }
-                        } catch (_: Exception) {}
-                    }
-                }
-
-                val finalText = answer.toString().ifBlank {
-                    if (cancelRequested) "(Dihentikan)" else "Tidak ada teks terbaca dari provider."
-                }
-                turns.add(Turn("assistant", finalText))
-                saveHistory()
+                        },
+                        onConnection = { conn ->
+                            usedConn = conn
+                            activeConnections.add(conn)
+                        },
+                        isCancelled = { cancelRequested }
+                    )
+                )
+                turns.add(ChatTurn("assistant", result, "${agent.name} · ${agent.model}"))
+                saveActiveHistory()
+                val took = System.currentTimeMillis() - startMs
+                AgentStore.logActivity(prefs, agent.name, "chat.completed", "${agent.model} · ${took}ms", "ok")
                 runOnUiThread {
-                    responseTv.text = finalText
+                    responseTv.text = result
                     setStreamingUi(false)
-                    updateStatusIdle()
+                    refreshHeader()
                     scrollToBottom()
                 }
             } catch (e: Exception) {
                 val msg = if (cancelRequested) "(Dihentikan)" else "Gagal: ${e.message ?: "koneksi bermasalah"}"
+                AgentStore.logActivity(prefs, agent.name, "chat.error", msg.take(120), "error")
                 runOnUiThread {
                     responseTv.text = msg
                     setStreamingUi(false)
-                    if (cancelRequested) updateStatusIdle() else setStatus("Connection error", cDanger)
+                    if (cancelRequested) refreshHeader() else setStatus("Connection error", cDanger)
                 }
             } finally {
-                activeConnection = null
+                usedConn?.let { activeConnections.remove(it) }
+            }
+        }
+    }
+
+    // ─── PARALLEL COMPARE MODE (e.g. JARVIS Astra vs Sol) ────────────────────────
+
+    private fun openCompareDialog() {
+        val apiAgents = agents.filter { !it.isWeb }
+        if (apiAgents.size < 2) {
+            Toast.makeText(this, "Add at least 2 API agents to compare.", Toast.LENGTH_SHORT).show()
+            selectTab(Tab.AGENTS)
+            return
+        }
+
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(4))
+        }
+        box.addView(label("Select agents to run in parallel:", 12f, cMuted, bold = true))
+        box.addView(space(6))
+        val checks = apiAgents.mapIndexed { idx, a ->
+            CheckBox(this).apply {
+                text = "${a.glyph} ${a.name} (${a.model})${if (!a.isConfigured) " — needs key" else ""}"
+                setTextColor(cText)
+                isChecked = idx < 2 && a.isConfigured
+            }.also { box.addView(it) }
+        }
+        box.addView(space(10))
+        val promptInput = styledInput("Prompt to send to selected agents…", multiline = true)
+        box.addView(promptInput)
+
+        AlertDialog.Builder(this)
+            .setTitle("⇄ Parallel Multi-Agent Compare")
+            .setView(box)
+            .setPositiveButton("Run All") { _, _ ->
+                val selected = apiAgents.filterIndexed { idx, _ -> checks[idx].isChecked }
+                val prompt = promptInput.text.toString().trim()
+                if (selected.isEmpty() || prompt.isEmpty()) {
+                    Toast.makeText(this, "Pick agents and enter a prompt.", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                val missing = selected.filter { !it.isConfigured }
+                if (missing.isNotEmpty()) {
+                    Toast.makeText(this, "API key missing for: ${missing.joinToString { it.name }}", Toast.LENGTH_LONG).show()
+                    return@setPositiveButton
+                }
+                if (activeTab != Tab.CHAT) selectTab(Tab.CHAT)
+                runParallelCompare(selected, prompt)
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun runParallelCompare(selected: List<AgentProfile>, prompt: String) {
+        turns.add(ChatTurn("user", prompt, "Compare (${selected.size} agents)"))
+        saveActiveHistory()
+        redrawTranscript()
+
+        cancelRequested = false
+        setStreamingUi(true)
+        setStatus("Running ${selected.size} agents…", cViolet)
+        AgentStore.logActivity(prefs, "Compare", "compare.run", selected.joinToString(", ") { "${it.name} (${it.model})" }, "info")
+
+        val remaining = java.util.concurrent.atomic.AtomicInteger(selected.size)
+
+        selected.forEach { target ->
+            val tv = addBubble("assistant", "Running ${target.name}…", "${target.glyph} ${target.name} · ${target.model}")
+            val singleHistory = listOf(ChatTurn("user", prompt))
+            worker.execute {
+                var usedConn: HttpURLConnection? = null
+                try {
+                    val result = AgentClient.callAgent(
+                        target,
+                        singleHistory,
+                        AgentClient.StreamCallbacks(
+                            onDelta = { partial ->
+                                runOnUiThread {
+                                    tv.text = partial
+                                    scrollToBottom()
+                                }
+                            },
+                            onConnection = { conn ->
+                                usedConn = conn
+                                activeConnections.add(conn)
+                            },
+                            isCancelled = { cancelRequested }
+                        )
+                    )
+                    turns.add(ChatTurn("assistant", result, "${target.glyph} ${target.name} · ${target.model}"))
+                    saveActiveHistory()
+                    AgentStore.logActivity(prefs, target.name, "compare.done", "${target.model} finished", "ok")
+                    runOnUiThread { tv.text = result }
+                } catch (e: Exception) {
+                    val msg = "Gagal (${target.name}): ${e.message ?: "error"}"
+                    AgentStore.logActivity(prefs, target.name, "compare.error", msg.take(120), "error")
+                    runOnUiThread { tv.text = msg }
+                } finally {
+                    usedConn?.let { activeConnections.remove(it) }
+                    if (remaining.decrementAndGet() == 0) {
+                        runOnUiThread {
+                            setStreamingUi(false)
+                            refreshHeader()
+                            scrollToBottom()
+                        }
+                    }
+                }
             }
         }
     }
 
     private fun confirmClearChat() {
+        val a = currentAgent()
         AlertDialog.Builder(this)
-            .setTitle("Clear conversation?")
-            .setMessage("This removes local chat history from this device.")
+            .setTitle("Clear ${a.name} chat?")
+            .setMessage("Only ${a.name}'s local conversation history will be deleted. Other agents are unaffected.")
             .setPositiveButton("Clear") { _, _ ->
                 turns.clear()
-                saveHistory()
+                saveActiveHistory()
                 redrawTranscript()
             }
             .setNegativeButton("Cancel", null)
             .show()
     }
 
-    // ─── BROWSER SPACE ───────────────────────────────────────────────────────────
+    // ─── AGENTS HUB (MULTI-AGENT ISOLATED PROFILES) ──────────────────────────────
+
+    private fun showAgents() {
+        val scroll = baseScroll()
+        val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+        body.addView(sectionHeader("Agents", "Connect multiple AI accounts with isolated keys, memory, soul & chat history."))
+
+        val actionRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(14) }
+        }
+        actionRow.addView(primaryButton("+ Add Agent") { openAddPresetDialog() }, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(6) })
+        actionRow.addView(pillButton("⇄ Compare", bgColor = cSurface, borderColor = cBorder) { openCompareDialog() }, LinearLayout.LayoutParams(-2, -1).apply { leftMargin = dp(6) })
+        body.addView(actionRow)
+
+        agents.forEach { a ->
+            val isActive = a.id == activeAgentId
+            val accent = parseHex(a.colorHex, cViolet)
+            val item = card(14, if (isActive) Color.parseColor("#172033") else cSurface).apply {
+                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(11) }
+            }
+
+            val top = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val (orb, _) = buildOrb(38, a.glyph.ifBlank { "✦" }, accent, cBlue, 16f, pulse = false)
+            top.addView(orb, LinearLayout.LayoutParams(dp(38), dp(38)).apply { rightMargin = dp(11) })
+
+            val info = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            val nameRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            nameRow.addView(label(a.name, 15f, cText, bold = true, maxLines = 1))
+            if (isActive) {
+                nameRow.addView(label("ACTIVE", 9f, cGreen, bold = true).apply {
+                    setPadding(dp(6), dp(2), dp(6), dp(2))
+                    background = rounded(Color.parseColor("#103028"), 6f)
+                    layoutParams = LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(7) }
+                })
+            }
+            info.addView(nameRow)
+            val meta = if (a.isWeb) "${a.protocolLabel()} · ${a.webUrl}" else "${a.protocolLabel()} · ${a.model}"
+            info.addView(label(meta, 11.5f, cMuted, maxLines = 1))
+            val statusTxt = when {
+                a.isWeb -> "● Web session profile"
+                a.isConfigured -> "● Key saved locally (isolated)"
+                else -> "● Missing API key"
+            }
+            val statusCol = if (a.isWeb) cAmber else if (a.isConfigured) cGreen else cDanger
+            info.addView(label(statusTxt, 11f, statusCol, bold = true))
+            top.addView(info, LinearLayout.LayoutParams(0, -2, 1f))
+            item.addView(top)
+
+            item.addView(space(10))
+            val btns = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            btns.addView(pillButton(if (isActive) "Open" else "Use") { switchToAgent(a, openTargetTab = true) }, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(5) })
+            btns.addView(pillButton("Edit") { openAgentEditor(a, isNew = false) }, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(5) })
+            btns.addView(pillButton("Clone") {
+                val copy = a.copy(
+                    id = "agent-" + UUID.randomUUID().toString().take(8),
+                    name = "${a.name} #2",
+                    apiKey = ""
+                )
+                agents.add(copy)
+                AgentStore.saveAgents(prefs, agents)
+                AgentStore.logActivity(prefs, copy.name, "agent.clone", "Cloned from ${a.name} (blank key)", "info")
+                showAgents()
+                openAgentEditor(copy, isNew = false)
+            }, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(5) })
+            if (agents.size > 1) {
+                btns.addView(pillButton("Del", bgColor = Color.parseColor("#2A1A21"), textColor = cDanger, borderColor = Color.parseColor("#472630")) {
+                    confirmDeleteAgent(a)
+                })
+            }
+            item.addView(btns)
+            body.addView(item)
+        }
+
+        // Info note on multi-account isolation
+        val isoCard = card(14, Color.parseColor("#111D2E"))
+        isoCard.addView(label("●  Zero-collision isolation", 13f, cCyan, bold = true))
+        isoCard.addView(space(3))
+        isoCard.addView(
+            label(
+                "API agents (JARVIS GPT-6 Astra, GPT-6.2 Sol, Hermes, OpenClaw) each keep separate API keys, base URLs, memory, soul, and chat history — zero collisions.",
+                12f,
+                cSubtext
+            )
+        )
+        body.addView(isoCard)
+
+        scroll.addView(body)
+        swapContent(scroll)
+    }
+
+    private fun openAddPresetDialog() {
+        val options = arrayOf(
+            "✦  JARVIS · GPT-6.3 Astra (Responses API)",
+            "✦  JARVIS · GPT-6 Astra (Responses API)",
+            "☀  JARVIS · GPT-6.2 Sol (Responses API)",
+            "⌘  Hermes / OpenClaw Gateway (Chat API)",
+            "◎  Muse / Web Agent Account (WebView)",
+            "●  Blank Custom Agent"
+        )
+        val kinds = arrayOf("astra63", "astra6", "sol62", "hermes", "muse_web", "custom")
+        AlertDialog.Builder(this)
+            .setTitle("Add AI Agent Preset")
+            .setItems(options) { _, which ->
+                val created = AgentStore.newPreset(kinds[which])
+                openAgentEditor(created, isNew = true)
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun openAgentEditor(agent: AgentProfile, isNew: Boolean) {
+        val scroll = ScrollView(this)
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(8))
+        }
+        scroll.addView(box)
+
+        val nameInput = styledInput("Agent name", agent.name)
+        val protoGroup = RadioGroup(this).apply { orientation = RadioGroup.HORIZONTAL }
+        val rResp = RadioButton(this).apply { text = "Responses"; setTextColor(cText); id = View.generateViewId() }
+        val rChat = RadioButton(this).apply { text = "Chat"; setTextColor(cText); id = View.generateViewId() }
+        val rWeb = RadioButton(this).apply { text = "Web"; setTextColor(cText); id = View.generateViewId() }
+        protoGroup.addView(rResp); protoGroup.addView(rChat); protoGroup.addView(rWeb)
+        when (agent.providerType) {
+            "chat_completions" -> protoGroup.check(rChat.id)
+            "web" -> protoGroup.check(rWeb.id)
+            else -> protoGroup.check(rResp.id)
+        }
+
+        val baseInput = styledInput("https://jarvisai.to/v1", agent.baseUrl)
+        val modelInput = styledInput("gpt-6-astra / gpt-6.2-sol", agent.model)
+        val keyInput = styledInput("sk-... (isolated per agent)", agent.apiKey, secret = true)
+        val webInput = styledInput("https://ai.meta.com/muse/", agent.webUrl.ifBlank { "https://ai.meta.com/muse/" })
+        val approvalCheck = CheckBox(this).apply {
+            text = "Require confirmation before sending (safe mode)"
+            setTextColor(cSubtext)
+            isChecked = agent.requireApproval
+        }
+
+        box.addView(label("Name", 12f, cMuted, bold = true)); box.addView(nameInput); box.addView(space(10))
+        box.addView(label("Protocol", 12f, cMuted, bold = true)); box.addView(protoGroup); box.addView(space(10))
+        box.addView(label("Base URL (for API agents)", 12f, cMuted, bold = true)); box.addView(baseInput); box.addView(space(8))
+        box.addView(label("Model ID (for API agents)", 12f, cMuted, bold = true)); box.addView(modelInput); box.addView(space(8))
+        box.addView(label("API key (stored locally per profile)", 12f, cMuted, bold = true)); box.addView(keyInput); box.addView(space(8))
+        box.addView(label("Web URL (for Web agents like Muse)", 12f, cMuted, bold = true)); box.addView(webInput); box.addView(space(10))
+        box.addView(approvalCheck)
+
+        AlertDialog.Builder(this)
+            .setTitle(if (isNew) "New Agent Profile" else "Edit · ${agent.name}")
+            .setView(scroll)
+            .setPositiveButton("Save") { _, _ ->
+                val proto = when (protoGroup.checkedRadioButtonId) {
+                    rChat.id -> "chat_completions"
+                    rWeb.id -> "web"
+                    else -> "responses"
+                }
+                val updated = agent.copy(
+                    name = nameInput.text.toString().trim().ifBlank { agent.name },
+                    providerType = proto,
+                    baseUrl = baseInput.text.toString().trim(),
+                    model = modelInput.text.toString().trim(),
+                    apiKey = keyInput.text.toString().trim(),
+                    webUrl = webInput.text.toString().trim(),
+                    requireApproval = approvalCheck.isChecked
+                )
+                if (isNew) {
+                    agents.add(updated)
+                    AgentStore.logActivity(prefs, updated.name, "agent.create", "${updated.protocolLabel()} · ${updated.model.ifBlank { updated.webUrl }}", "ok")
+                } else {
+                    val idx = agents.indexOfFirst { it.id == agent.id }
+                    if (idx >= 0) agents[idx] = updated
+                    AgentStore.logActivity(prefs, updated.name, "agent.update", updated.protocolLabel(), "info")
+                }
+                AgentStore.saveAgents(prefs, agents)
+                refreshHeader()
+                if (activeTab == Tab.AGENTS) showAgents()
+                else if (activeTab == Tab.CHAT) showChat()
+            }
+            .setNeutralButton("Memory") { _, _ -> openMemoryDialog(agent) }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun confirmDeleteAgent(agent: AgentProfile) {
+        AlertDialog.Builder(this)
+            .setTitle("Remove ${agent.name}?")
+            .setMessage("This deletes the agent profile and its isolated local chat history.")
+            .setPositiveButton("Remove") { _, _ ->
+                agents.removeAll { it.id == agent.id }
+                AgentStore.deleteHistory(prefs, agent.id)
+                AgentStore.saveAgents(prefs, agents)
+                if (activeAgentId == agent.id) {
+                    activeAgentId = agents.first().id
+                    AgentStore.setActiveId(prefs, activeAgentId)
+                    loadActiveHistory()
+                }
+                AgentStore.logActivity(prefs, agent.name, "agent.delete", "Profile removed", "info")
+                refreshHeader()
+                showAgents()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    // ─── BROWSER SPACE (WEB AGENTS) ──────────────────────────────────────────────
 
     private fun showBrowser() {
         val screen = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), dp(10), dp(12), dp(8))
+            setPadding(dp(12), dp(8), dp(12), dp(8))
         }
 
-        val lastUrl = prefs.getString("last_url", "https://www.google.com").orEmpty().ifBlank { "https://www.google.com" }
-        val address = styledInput("Search or enter URL…", lastUrl)
+        val webAgents = agents.filter { it.isWeb }
+        val activeWeb = webAgents.firstOrNull { it.id == selectedWebAgentId } ?: webAgents.firstOrNull()
+        val defaultUrl = activeWeb?.webUrl?.ifBlank { "https://ai.meta.com/muse/" }
+            ?: prefs.getString("last_url", "https://www.google.com").orEmpty().ifBlank { "https://www.google.com" }
+
+        // Web profile switcher strip
+        if (webAgents.isNotEmpty()) {
+            val strip = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(6) }
+            }
+            val profileLabel = label("Web profile: ${activeWeb?.name ?: "Browser"}", 11.5f, cAmber, bold = true, maxLines = 1)
+            strip.addView(profileLabel, LinearLayout.LayoutParams(0, -2, 1f))
+            if (webAgents.size > 1) {
+                strip.addView(pillButton("Switch") {
+                    val names = webAgents.map { "${it.glyph} ${it.name}" }.toTypedArray()
+                    AlertDialog.Builder(this)
+                        .setTitle("Select Web Agent Profile")
+                        .setItems(names) { _, which ->
+                            selectedWebAgentId = webAgents[which].id
+                            showBrowser()
+                        }.show()
+                }, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(6) })
+            }
+            strip.addView(pillButton("Clear cookies", bgColor = Color.parseColor("#2A1A21"), textColor = cDanger, borderColor = Color.parseColor("#472630")) {
+                clearWebSession(activeWeb?.name ?: "Browser")
+            })
+            screen.addView(strip)
+        }
+
+        val address = styledInput("Search or enter URL…", defaultUrl)
 
         val progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
@@ -780,13 +1212,13 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        toolbar.addView(iconButton("‹") { if (web.canGoBack()) web.goBack() }, LinearLayout.LayoutParams(dp(38), dp(42)).apply { rightMargin = dp(6) })
-        toolbar.addView(iconButton("›") { if (web.canGoForward()) web.goForward() }, LinearLayout.LayoutParams(dp(38), dp(42)).apply { rightMargin = dp(6) })
-        toolbar.addView(address, LinearLayout.LayoutParams(0, dp(42), 1f).apply { rightMargin = dp(6) })
-        toolbar.addView(primaryButton("Go") { loadBrowserUrl(address.text.toString(), web) }, LinearLayout.LayoutParams(-2, dp(42)))
+        toolbar.addView(iconButton("‹") { if (web.canGoBack()) web.goBack() }, LinearLayout.LayoutParams(dp(36), dp(40)).apply { rightMargin = dp(5) })
+        toolbar.addView(iconButton("›") { if (web.canGoForward()) web.goForward() }, LinearLayout.LayoutParams(dp(36), dp(40)).apply { rightMargin = dp(5) })
+        toolbar.addView(address, LinearLayout.LayoutParams(0, dp(40), 1f).apply { rightMargin = dp(5) })
+        toolbar.addView(primaryButton("Go") { loadBrowserUrl(address.text.toString(), web) }, LinearLayout.LayoutParams(-2, dp(40)))
 
         screen.addView(toolbar)
-        screen.addView(space(6))
+        screen.addView(space(5))
         screen.addView(progress, LinearLayout.LayoutParams(-1, dp(3)))
         screen.addView(space(4))
 
@@ -797,19 +1229,34 @@ class MainActivity : Activity() {
         webWrap.addView(web, FrameLayout.LayoutParams(-1, -1))
         screen.addView(webWrap, LinearLayout.LayoutParams(-1, 0, 1f))
 
+        screen.addView(
+            label(
+                "Note: Android WebView shares one cookie jar per app process. Tap 'Clear cookies' before switching web accounts, or use Android Work Profile for simultaneous logins.",
+                10.5f,
+                cMuted
+            ).apply { setPadding(dp(4), dp(6), dp(4), 0) }
+        )
+
         swapContent(screen)
-        loadBrowserUrl(lastUrl, web)
+        loadBrowserUrl(defaultUrl, web)
+    }
+
+    private fun clearWebSession(profileName: String) {
+        CookieManager.getInstance().removeAllCookies(null)
+        CookieManager.getInstance().flush()
+        WebStorage.getInstance().deleteAllData()
+        activeWebView?.clearCache(true)
+        AgentStore.logActivity(prefs, profileName, "session.cleared", "Cookies & WebStorage cleared", "info")
+        Toast.makeText(this, "Web session cleared. Safe to sign in to another account.", Toast.LENGTH_LONG).show()
+        activeWebView?.reload()
     }
 
     private fun loadBrowserUrl(raw: String, web: WebView) {
         var url = raw.trim()
         if (url.isEmpty()) return
         if (!url.startsWith("http://") && !url.startsWith("https://")) {
-            url = if (url.contains(".") && !url.contains(" ")) {
-                "https://$url"
-            } else {
-                "https://www.google.com/search?q=" + Uri.encode(url)
-            }
+            url = if (url.contains(".") && !url.contains(" ")) "https://$url"
+            else "https://www.google.com/search?q=" + Uri.encode(url)
         }
         prefs.edit().putString("last_url", url).apply()
         web.loadUrl(url)
@@ -820,80 +1267,66 @@ class MainActivity : Activity() {
     private fun showSkills() {
         val scroll = baseScroll()
         val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val a = currentAgent()
 
-        body.addView(sectionHeader("Skills", "Extend JARVIS with reusable workflows and local skill notes."))
+        body.addView(sectionHeader("Skills", "Per-agent Soul instructions & installable GitHub SKILL.md packages."))
 
-        // Quick skill notes card
-        val notesCard = card()
-        val notesHeader = LinearLayout(this).apply {
+        val soulCard = card()
+        val head = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        notesHeader.addView(label("Active skill instructions", 15f, cText, bold = true), LinearLayout.LayoutParams(0, -2, 1f))
-        notesHeader.addView(pillButton("Edit") { openMemoryDialog() })
-        notesCard.addView(notesHeader)
-        notesCard.addView(space(6))
-        val savedNotes = prefs.getString("skills", "").orEmpty()
-        notesCard.addView(
-            label(
-                if (savedNotes.isBlank()) "No active instructions yet. Tap Edit to guide how JARVIS behaves."
-                else savedNotes.take(220),
-                13f,
-                cMuted
-            )
-        )
-        body.addView(notesCard)
+        head.addView(label("${a.glyph} ${a.name} · Soul & Memory", 14.5f, cText, bold = true), LinearLayout.LayoutParams(0, -2, 1f))
+        head.addView(pillButton("Edit") { openMemoryDialog(a) })
+        soulCard.addView(head)
+        soulCard.addView(space(6))
+        val preview = a.soul.ifBlank { "No soul instructions set for ${a.name} yet." }
+        soulCard.addView(label(preview.take(220), 12.5f, cMuted))
+        body.addView(soulCard)
         body.addView(space(14))
 
-        // Install from GitHub card
         val installCard = card()
-        installCard.addView(label("Install from GitHub", 15f, cText, bold = true))
-        installCard.addView(space(4))
-        installCard.addView(label("Paste a public repository URL, ZIP archive, or raw .skill link.", 12f, cMuted))
+        installCard.addView(label("Install from GitHub (OpenClaw / Hermes compatible)", 14.5f, cText, bold = true))
+        installCard.addView(space(3))
+        installCard.addView(label("Paste a public repo URL, ZIP archive, or raw SKILL.md / .skill URL.", 12f, cMuted))
         installCard.addView(space(10))
         val urlInput = styledInput("https://github.com/owner/repo")
         installCard.addView(urlInput)
         installCard.addView(space(10))
         installCard.addView(primaryButton("Download & install") { downloadSkill(urlInput.text.toString()) })
         body.addView(installCard)
-        body.addView(space(18))
+        body.addView(space(16))
 
-        body.addView(label("INSTALLED ON THIS DEVICE", 11f, cMuted, bold = true).apply {
-            setPadding(dp(4), 0, dp(4), dp(8))
-        })
+        body.addView(label("INSTALLED ON THIS DEVICE", 11f, cMuted, bold = true).apply { setPadding(dp(4), 0, dp(4), dp(8)) })
 
         val dir = File(filesDir, "skills")
         val files = dir.listFiles()?.sortedByDescending { it.lastModified() }.orEmpty()
         if (files.isEmpty()) {
-            val emptyCard = card(18)
+            val emptyCard = card(16)
             emptyCard.addView(label("No skills installed yet.", 14f, cSubtext, bold = true))
             emptyCard.addView(space(3))
-            emptyCard.addView(label("Downloaded skill packages will appear here and stay offline on your device.", 12f, cMuted))
+            emptyCard.addView(label("Downloaded skill packages stay offline on your device.", 12f, cMuted))
             body.addView(emptyCard)
         } else {
             files.forEach { file ->
-                val item = card(14).apply {
-                    layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) }
+                val item = card(13).apply {
+                    layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(9) }
                 }
                 val top = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
                 }
-                val badge = buildOrb(34, 13f, pulse = false)
-                top.addView(badge, LinearLayout.LayoutParams(dp(34), dp(34)).apply { rightMargin = dp(12) })
-
+                val (orb, _) = buildOrb(32, "✦", cBlue, cViolet, 12f, pulse = false)
+                top.addView(orb, LinearLayout.LayoutParams(dp(32), dp(32)).apply { rightMargin = dp(10) })
                 val info = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
                 info.addView(label(file.name, 14f, cText, bold = true, maxLines = 1))
                 info.addView(label(if (file.isDirectory) "Package folder · local" else "Skill file · local", 11f, cMuted))
                 top.addView(info, LinearLayout.LayoutParams(0, -2, 1f))
-
-                top.addView(
-                    pillButton("Remove", bgColor = Color.parseColor("#2A1A21"), textColor = cDanger, borderColor = Color.parseColor("#472630")) {
-                        file.deleteRecursively()
-                        Toast.makeText(this, "Removed ${file.name}", Toast.LENGTH_SHORT).show()
-                        showSkills()
-                    }
-                )
+                top.addView(pillButton("Remove", bgColor = Color.parseColor("#2A1A21"), textColor = cDanger, borderColor = Color.parseColor("#472630")) {
+                    file.deleteRecursively()
+                    AgentStore.logActivity(prefs, "Skills", "skill.remove", file.name, "info")
+                    showSkills()
+                })
                 item.addView(top)
                 body.addView(item)
             }
@@ -945,11 +1378,13 @@ class MainActivity : Activity() {
                 } else {
                     conn.inputStream.use { input -> FileOutputStream(File(folder, "$safe.skill")).use { input.copyTo(it) } }
                 }
+                AgentStore.logActivity(prefs, "Skills", "skill.install", safe, "ok")
                 runOnUiThread {
                     Toast.makeText(this, "Skill installed", Toast.LENGTH_LONG).show()
                     if (activeTab == Tab.SKILLS) showSkills()
                 }
             } catch (e: Exception) {
+                AgentStore.logActivity(prefs, "Skills", "skill.error", e.message.orEmpty().take(120), "error")
                 runOnUiThread {
                     Toast.makeText(this, "Failed: ${e.message}", Toast.LENGTH_LONG).show()
                 }
@@ -957,64 +1392,114 @@ class MainActivity : Activity() {
         }
     }
 
-    // ─── CONNECTORS SPACE ────────────────────────────────────────────────────────
+    // ─── CONTROL SPACE (ACTIVITY LOG, CONNECTORS & OPEN-SOURCE ECOSYSTEM) ────────
 
-    private fun showConnectors() {
+    private fun showControl() {
         val scroll = baseScroll()
         val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
-        body.addView(sectionHeader("Connectors", "Manage API endpoints and local integrations you trust."))
+        body.addView(sectionHeader("Control", "Activity log, API connectors, and open-source agent integrations."))
 
-        // Trust banner (Muse-style privacy & control indicator)
-        val trustCard = card(14, Color.parseColor("#111D2E")).apply {
+        // Open-source ecosystem guide card
+        val ossCard = card(14, Color.parseColor("#111D2E")).apply {
             layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(14) }
         }
-        trustCard.addView(label("●  You're in control", 13f, cGreen, bold = true))
-        trustCard.addView(space(3))
-        trustCard.addView(label("All connector tokens are stored locally on this device and can be revoked anytime.", 12f, cSubtext))
-        body.addView(trustCard)
+        ossCard.addView(label("⌘  Open-Source Agents Ready", 14f, cCyan, bold = true))
+        ossCard.addView(space(4))
+        ossCard.addView(
+            label(
+                "Connect self-hosted OpenClaw, Hermes Agent, or Nanobot gateways via the 'Chat' protocol preset in the Agents tab. No vendor lock-in, keys stay local.",
+                12f,
+                cSubtext
+            )
+        )
+        ossCard.addView(space(8))
+        ossCard.addView(pillButton("+ Connect Hermes / OpenClaw", bgColor = cSurface2) {
+            openAgentEditor(AgentStore.newPreset("hermes"), isNew = true)
+        })
+        body.addView(ossCard)
 
-        body.addView(primaryButton("+ Add connector") { addConnectorDialog() })
-        body.addView(space(16))
+        // Connectors section
+        val connHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(2), dp(2), dp(2), dp(8))
+        }
+        connHeader.addView(label("CONNECTORS", 11f, cMuted, bold = true), LinearLayout.LayoutParams(0, -2, 1f))
+        connHeader.addView(pillButton("+ Add") { addConnectorDialog() })
+        body.addView(connHeader)
 
-        val arr = connectors()
+        val arr = AgentStore.loadConnectors(prefs)
         if (arr.length() == 0) {
-            val emptyCard = card(18)
-            emptyCard.addView(label("No connectors added", 14f, cSubtext, bold = true))
-            emptyCard.addView(space(3))
-            emptyCard.addView(label("Add custom API endpoints to expand what JARVIS can access.", 12f, cMuted))
-            body.addView(emptyCard)
+            body.addView(card(13).apply {
+                addView(label("No extra connectors saved yet.", 13f, cMuted))
+                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(14) }
+            })
         } else {
             for (i in 0 until arr.length()) {
                 val obj = arr.getJSONObject(i)
                 val hasToken = obj.optString("token").isNotBlank()
-                val item = card(15).apply {
-                    layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) }
+                val item = card(13).apply {
+                    layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(9) }
                 }
                 val top = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
                 }
                 val info = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-                info.addView(label(obj.optString("name", "Connector"), 15f, cText, bold = true))
-                info.addView(label(obj.optString("base"), 12f, cMuted, maxLines = 1))
-                info.addView(space(4))
-                info.addView(
-                    label(
-                        if (hasToken) "●  Token stored locally" else "●  No token saved",
-                        11f,
-                        if (hasToken) cGreen else cAmber,
-                        bold = true
-                    )
-                )
+                info.addView(label(obj.optString("name", "Connector"), 14f, cText, bold = true))
+                info.addView(label(obj.optString("base"), 11.5f, cMuted, maxLines = 1))
+                info.addView(label(if (hasToken) "● Token stored locally" else "● No token", 10.5f, if (hasToken) cGreen else cAmber, bold = true))
                 top.addView(info, LinearLayout.LayoutParams(0, -2, 1f))
-                top.addView(
-                    pillButton("Revoke", bgColor = Color.parseColor("#2A1A21"), textColor = cDanger, borderColor = Color.parseColor("#472630")) {
-                        removeConnector(i)
-                        showConnectors()
-                    }
-                )
+                top.addView(pillButton("Revoke", bgColor = Color.parseColor("#2A1A21"), textColor = cDanger, borderColor = Color.parseColor("#472630")) {
+                    removeConnector(i, obj.optString("name", "Connector"))
+                    showControl()
+                })
                 item.addView(top)
+                body.addView(item)
+            }
+            body.addView(space(6))
+        }
+
+        // Activity Log section (Muse-style audit log, zero secrets)
+        val logHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(2), dp(8), dp(2), dp(8))
+        }
+        logHeader.addView(label("ACTIVITY LOG (NO SECRETS)", 11f, cMuted, bold = true), LinearLayout.LayoutParams(0, -2, 1f))
+        val entries = AgentStore.loadActivity(prefs)
+        if (entries.isNotEmpty()) {
+            logHeader.addView(pillButton("Clear log") {
+                AgentStore.clearActivity(prefs)
+                showControl()
+            })
+        }
+        body.addView(logHeader)
+
+        if (entries.isEmpty()) {
+            body.addView(card(13).apply {
+                addView(label("No activity logged yet. Agent runs, switches, and installs will appear here.", 12.5f, cMuted))
+            })
+        } else {
+            val fmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+            entries.take(30).forEach { entry ->
+                val color = when (entry.status) {
+                    "ok" -> cGreen
+                    "error" -> cDanger
+                    else -> cCyan
+                }
+                val item = card(12).apply {
+                    layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(7) }
+                }
+                val top = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                top.addView(label("● ${entry.agentName} · ${entry.action}", 12f, color, bold = true), LinearLayout.LayoutParams(0, -2, 1f))
+                top.addView(label(fmt.format(Date(entry.timestamp)), 10.5f, cMuted))
+                item.addView(top)
+                if (entry.detail.isNotBlank()) {
+                    item.addView(space(2))
+                    item.addView(label(entry.detail, 11.5f, cSubtext, maxLines = 2))
+                }
                 body.addView(item)
             }
         }
@@ -1031,115 +1516,68 @@ class MainActivity : Activity() {
         val name = styledInput("Name", "My connector")
         val base = styledInput("Base URL", "https://")
         val token = styledInput("Token (optional)", secret = true)
-        box.addView(label("Name", 12f, cMuted, bold = true))
-        box.addView(name)
-        box.addView(space(10))
-        box.addView(label("Base URL", 12f, cMuted, bold = true))
-        box.addView(base)
-        box.addView(space(10))
-        box.addView(label("Access token (optional)", 12f, cMuted, bold = true))
-        box.addView(token)
+        box.addView(label("Name", 12f, cMuted, bold = true)); box.addView(name); box.addView(space(8))
+        box.addView(label("Base URL", 12f, cMuted, bold = true)); box.addView(base); box.addView(space(8))
+        box.addView(label("Access token (optional)", 12f, cMuted, bold = true)); box.addView(token)
 
         AlertDialog.Builder(this)
             .setTitle("Add connector")
             .setView(box)
             .setPositiveButton("Add") { _, _ ->
-                val arr = connectors()
-                arr.put(
-                    JSONObject()
-                        .put("name", name.text.toString().trim().ifBlank { "Connector" })
-                        .put("base", base.text.toString().trim())
-                        .put("token", token.text.toString().trim())
-                )
-                prefs.edit().putString("connectors", arr.toString()).apply()
-                showConnectors()
+                val arr = AgentStore.loadConnectors(prefs)
+                val cName = name.text.toString().trim().ifBlank { "Connector" }
+                arr.put(JSONObject().put("name", cName).put("base", base.text.toString().trim()).put("token", token.text.toString().trim()))
+                AgentStore.saveConnectors(prefs, arr)
+                AgentStore.logActivity(prefs, "Connectors", "connector.add", cName, "ok")
+                showControl()
             }
             .setNegativeButton("Cancel", null)
             .show()
     }
 
-    private fun connectors(): JSONArray = try {
-        JSONArray(prefs.getString("connectors", "[]").orEmpty())
-    } catch (_: Exception) {
-        JSONArray()
-    }
-
-    private fun removeConnector(index: Int) {
-        val old = connectors()
-        val next = JSONArray()
+    private fun removeConnector(index: Int, name: String) {
+        val old = AgentStore.loadConnectors(prefs)
+        val next = org.json.JSONArray()
         for (i in 0 until old.length()) {
             if (i != index) next.put(old.get(i))
         }
-        prefs.edit().putString("connectors", next.toString()).apply()
+        AgentStore.saveConnectors(prefs, next)
+        AgentStore.logActivity(prefs, "Connectors", "connector.revoke", name, "info")
     }
 
-    // ─── DIALOGS ─────────────────────────────────────────────────────────────────
+    // ─── MEMORY & SOUL DIALOG (PER-AGENT ISOLATED) ───────────────────────────────
 
-    private fun openMemoryDialog() {
+    private fun openMemoryDialog(agent: AgentProfile) {
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(12), dp(20), dp(4))
         }
-        val memory = styledInput("What should JARVIS remember about you?", prefs.getString("memory", "").orEmpty(), multiline = true)
-        val skills = styledInput("How should JARVIS behave or respond?", prefs.getString("skills", "").orEmpty(), multiline = true)
+        val memoryInput = styledInput("Facts & context for ${agent.name} only…", agent.memory, multiline = true)
+        val soulInput = styledInput("How should ${agent.name} behave?", agent.soul, multiline = true)
 
-        box.addView(label("Memory (facts & context)", 12f, cMuted, bold = true))
+        box.addView(label("Memory (isolated to ${agent.name})", 12f, cMuted, bold = true))
         box.addView(space(4))
-        box.addView(memory)
+        box.addView(memoryInput)
         box.addView(space(12))
-        box.addView(label("Soul / skill instructions", 12f, cMuted, bold = true))
+        box.addView(label("Soul / system instructions", 12f, cMuted, bold = true))
         box.addView(space(4))
-        box.addView(skills)
+        box.addView(soulInput)
 
         AlertDialog.Builder(this)
-            .setTitle("Memory & Persona")
+            .setTitle("${agent.glyph} ${agent.name} · Memory & Soul")
             .setView(box)
             .setPositiveButton("Save") { _, _ ->
-                prefs.edit()
-                    .putString("memory", memory.text.toString().trim())
-                    .putString("skills", skills.text.toString().trim())
-                    .apply()
-                Toast.makeText(this, "Memory updated", Toast.LENGTH_SHORT).show()
+                val updated = agent.copy(
+                    memory = memoryInput.text.toString().trim(),
+                    soul = soulInput.text.toString().trim()
+                )
+                val idx = agents.indexOfFirst { it.id == agent.id }
+                if (idx >= 0) agents[idx] = updated
+                AgentStore.saveAgents(prefs, agents)
+                AgentStore.logActivity(prefs, updated.name, "memory.update", "Updated isolated memory & soul", "ok")
+                Toast.makeText(this, "Saved for ${updated.name}", Toast.LENGTH_SHORT).show()
                 if (activeTab == Tab.SKILLS) showSkills()
             }
-            .setNegativeButton("Cancel", null)
-            .show()
-    }
-
-    private fun openSettingsDialog() {
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(12), dp(20), dp(4))
-        }
-        val base = styledInput("https://jarvisai.to/v1", prefs.getString("base", "https://jarvisai.to/v1").orEmpty())
-        val model = styledInput("gpt-6-astra", prefs.getString("model", "gpt-6-astra").orEmpty())
-        val key = styledInput("sk-...", prefs.getString("key", "").orEmpty(), secret = true)
-
-        box.addView(label("Base URL", 12f, cMuted, bold = true))
-        box.addView(space(4))
-        box.addView(base)
-        box.addView(space(10))
-        box.addView(label("Model", 12f, cMuted, bold = true))
-        box.addView(space(4))
-        box.addView(model)
-        box.addView(space(10))
-        box.addView(label("API key (stored locally)", 12f, cMuted, bold = true))
-        box.addView(space(4))
-        box.addView(key)
-
-        AlertDialog.Builder(this)
-            .setTitle("JARVIS API Settings")
-            .setView(box)
-            .setPositiveButton("Save") { _, _ ->
-                prefs.edit()
-                    .putString("base", base.text.toString().trim())
-                    .putString("model", model.text.toString().trim())
-                    .putString("key", key.text.toString().trim())
-                    .apply()
-                updateStatusIdle()
-                if (activeTab == Tab.CHAT && turns.isEmpty()) redrawTranscript()
-            }
-            .setNeutralButton("Memory") { _, _ -> openMemoryDialog() }
             .setNegativeButton("Cancel", null)
             .show()
     }
@@ -1150,30 +1588,13 @@ class MainActivity : Activity() {
         view.alpha = 0f
         content.removeAllViews()
         content.addView(view, FrameLayout.LayoutParams(-1, -1))
-        view.animate().alpha(1f).setDuration(180L).start()
-    }
-
-    private fun restoreHistory() {
-        try {
-            val arr = JSONArray(prefs.getString("history", "[]").orEmpty())
-            for (i in 0 until arr.length()) {
-                val item = arr.getJSONObject(i)
-                turns.add(Turn(item.getString("role"), item.getString("text")))
-            }
-        } catch (_: Exception) {}
-    }
-
-    private fun saveHistory() {
-        val arr = JSONArray()
-        turns.takeLast(80).forEach {
-            arr.put(JSONObject().put("role", it.role).put("text", it.text))
-        }
-        prefs.edit().putString("history", arr.toString()).apply()
+        view.animate().alpha(1f).setDuration(160L).start()
     }
 
     override fun onDestroy() {
         cancelRequested = true
-        try { activeConnection?.disconnect() } catch (_: Exception) {}
+        activeConnections.forEach { try { it.disconnect() } catch (_: Exception) {} }
+        activeConnections.clear()
         activeWebView?.destroy()
         worker.shutdownNow()
         super.onDestroy()
