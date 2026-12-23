@@ -25,7 +25,9 @@ data class AgentProfile(
     val requireApproval: Boolean = false,
     val webUrl: String = "",
     /** Opt-in: may receive this chat as automatic fallback. Default off for isolation. */
-    val allowFallback: Boolean = false
+    val allowFallback: Boolean = false,
+    /** Names of installed skills active for this agent; injected into the system prompt. */
+    val enabledSkills: List<String> = emptyList()
 ) {
     val isWeb: Boolean get() = providerType == "web"
     val isConfigured: Boolean get() = if (isWeb) webUrl.isNotBlank() else apiKey.isNotBlank() && baseUrl.isNotBlank()
@@ -51,6 +53,7 @@ data class AgentProfile(
         .put("requireApproval", requireApproval)
         .put("webUrl", webUrl)
         .put("allowFallback", allowFallback)
+        .put("enabledSkills", JSONArray(enabledSkills))
 
     companion object {
         fun fromJson(obj: JSONObject): AgentProfile = AgentProfile(
@@ -66,7 +69,16 @@ data class AgentProfile(
             glyph = obj.optString("glyph", "✦"),
             requireApproval = obj.optBoolean("requireApproval", false),
             webUrl = obj.optString("webUrl", ""),
-            allowFallback = obj.optBoolean("allowFallback", false)
+            allowFallback = obj.optBoolean("allowFallback", false),
+            enabledSkills = run {
+                val out = mutableListOf<String>()
+                val arr = obj.optJSONArray("enabledSkills")
+                if (arr != null) for (i in 0 until arr.length()) {
+                    val v = arr.optString(i)
+                    if (v.isNotBlank()) out.add(v)
+                }
+                out
+            }
         )
     }
 }
