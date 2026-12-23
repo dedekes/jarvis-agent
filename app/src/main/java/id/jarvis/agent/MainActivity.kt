@@ -92,7 +92,7 @@ class MainActivity : Activity() {
     private fun card() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(16, 14, 16, 14); setBackgroundColor(panel) }
 
     private fun inputField(hint: String, value: String = "") = EditText(this).apply {
-        this.hint = hint; setText(value); setTextColor(text); setHintTextColor(muted); setPadding(14, 10, 14, 10); setBackgroundColor(panel2); textSize = 14f
+        this.hint = hint; setText(value); setTextColor(this@MainActivity.text); setHintTextColor(muted); setPadding(14, 10, 14, 10); setBackgroundColor(panel2); textSize = 14f
     }
 
     private fun primaryButton(title: String, action: () -> Unit) = Button(this).apply {
@@ -209,7 +209,7 @@ class MainActivity : Activity() {
     private fun removeConnector(index: Int) { val old = connectors(); val next = JSONArray(); for (i in 0 until old.length()) if (i != index) next.put(old.get(i)); prefs.edit().putString("connectors", next.toString()).apply() }
 
     private fun settings() {
-        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(8, 4, 8, 4) }; val base = inputField("Base URL", prefs.getString("base", "https://jarvisai.to/v1").orEmpty()); val model = inputField("Model", prefs.getString("model", "gpt-6-astra").orEmpty()); val key = inputField("API key", prefs.getString("key", "")).apply { inputType = 129 }; box.addView(base); box.addView(model); box.addView(key)
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(8, 4, 8, 4) }; val base = inputField("Base URL", prefs.getString("base", "https://jarvisai.to/v1").orEmpty()); val model = inputField("Model", prefs.getString("model", "gpt-6-astra").orEmpty()); val key = inputField("API key", prefs.getString("key", "").orEmpty()).apply { inputType = 129 }; box.addView(base); box.addView(model); box.addView(key)
         AlertDialog.Builder(this).setTitle("JARVIS API").setView(box).setPositiveButton("Save") { _, _ -> prefs.edit().putString("base", base.text.toString().trim()).putString("model", model.text.toString().trim()).putString("key", key.text.toString().trim()).apply() }.setNegativeButton("Cancel", null).show()
     }
 
