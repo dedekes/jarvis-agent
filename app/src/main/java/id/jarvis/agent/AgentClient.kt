@@ -142,4 +142,71 @@ object AgentClient {
             ""
         }
     }
+
+    data class HealthResult(
+        val ok: Boolean,
+        val statusLabel: String,
+        val latencyMs: Long,
+        val code: Int,
+        val detail: String
+    )
+
+    fun pingAgent(agent: AgentProfile): HealthResult {
+        if (agent.isWeb) {
+            val urlStr = agent.webUrl.trim()
+            if (urlStr.isBlank()) return HealthResult(false, "NO URL", 0L, 0, "Web URL kosong")
+            val t0 = System.currentTimeMillis()
+            return try {
+                val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 7000
+                    readTimeout = 7000
+                    instanceFollowRedirects = true
+                }
+                val code = conn.responseCode
+                val ms = System.currentTimeMillis() - t0
+                conn.disconnect()
+                if (code in 200..399) {
+                    HealthResult(true, "ONLINE", ms, code, "HTTP $code · ${ms}ms")
+                } else {
+                    HealthResult(false, "HTTP $code", ms, code, "Web returned HTTP $code")
+                }
+            } catch (e: Exception) {
+                val ms = System.currentTimeMillis() - t0
+                HealthResult(false, "OFFLINE", ms, 0, (e.message ?: "Unreachable").take(80))
+            }
+        }
+
+        val base = agent.baseUrl.trim().trimEnd('/')
+        if (base.isBlank()) return HealthResult(false, "NO URL", 0L, 0, "Base URL kosong")
+        if (agent.apiKey.isBlank() && !base.contains("127.0.0.1") && !base.contains("localhost")) {
+            return HealthResult(false, "NO KEY", 0L, 0, "API key belum diisi")
+        }
+
+        val t0 = System.currentTimeMillis()
+        return try {
+            val conn = (URL("$base/models").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 8000
+                readTimeout = 8000
+                if (agent.apiKey.isNotBlank()) {
+                    setRequestProperty("Authorization", "Bearer ${agent.apiKey}")
+                }
+                setRequestProperty("Accept", "application/json")
+            }
+            val code = conn.responseCode
+            val ms = System.currentTimeMillis() - t0
+            conn.disconnect()
+            when (code) {
+                in 200..299 -> HealthResult(true, "ONLINE", ms, code, "HTTP $code · ${ms}ms")
+                401, 403 -> HealthResult(false, "AUTH ERR", ms, code, "HTTP $code · Cek API key")
+                429 -> HealthResult(false, "429 LIMIT", ms, code, "HTTP 429 · Rate limited")
+                404 -> HealthResult(true, "REACHABLE", ms, code, "Host aktif (no /models)")
+                else -> HealthResult(false, "HTTP $code", ms, code, "HTTP $code · ${ms}ms")
+            }
+        } catch (e: Exception) {
+            val ms = System.currentTimeMillis() - t0
+            HealthResult(false, "OFFLINE", ms, 0, (e.message ?: "Connection failed").take(80))
+        }
+    }
 }

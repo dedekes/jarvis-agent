@@ -45,7 +45,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.zip.ZipInputStream
 
-private enum class Tab { CHAT, AGENTS, BROWSER, SKILLS, CONTROL }
+private enum class Tab { CHAT, ROUTER, AGENTS, BROWSER, SKILLS, CONTROL }
 
 class MainActivity : Activity() {
     private val worker = Executors.newCachedThreadPool()
@@ -75,6 +75,7 @@ class MainActivity : Activity() {
     private val activeConnections = CopyOnWriteArrayList<HttpURLConnection>()
     private var activeWebView: WebView? = null
     private var selectedWebAgentId: String = ""
+    private val healthMap = mutableMapOf<String, AgentClient.HealthResult>()
 
     // Muse-inspired dark obsidian + electric blue/violet palette
     private val cBg = Color.parseColor("#0B0E14")
@@ -371,9 +372,9 @@ class MainActivity : Activity() {
             setPadding(dp(6), dp(7), dp(6), dp(9))
         }
         navRow.addView(createNavItem(Tab.CHAT, "●", "Chat"))
+        navRow.addView(createNavItem(Tab.ROUTER, "9", "Router"))
         navRow.addView(createNavItem(Tab.AGENTS, "◈", "Agents"))
         navRow.addView(createNavItem(Tab.BROWSER, "◎", "Browser"))
-        navRow.addView(createNavItem(Tab.SKILLS, "✦", "Skills"))
         navRow.addView(createNavItem(Tab.CONTROL, "⌘", "Control"))
         navWrapper.addView(navRow)
         root.addView(navWrapper)
@@ -418,6 +419,7 @@ class MainActivity : Activity() {
         refreshHeader()
         when (tab) {
             Tab.CHAT -> showChat()
+            Tab.ROUTER -> showRouter()
             Tab.AGENTS -> showAgents()
             Tab.BROWSER -> showBrowser()
             Tab.SKILLS -> showSkills()
@@ -747,51 +749,65 @@ class MainActivity : Activity() {
 
         cancelRequested = false
         setStreamingUi(true)
-        setStatus("Thinking · ${agent.model}", cViolet)
+        setStatus("Routing · ${agent.model}", cViolet)
         AgentStore.logActivity(prefs, agent.name, "chat.sent", "${agent.model}: ${prompt.take(90)}", "info")
 
         val responseTv = addBubble("assistant", "…", "${agent.name} · ${agent.model}")
         scrollToBottom()
-        val startMs = System.currentTimeMillis()
         val historySnapshot = turns.toList()
+
+        // Active agent first, then other configured API agents as automatic fallback
+        val chain = listOf(agent) + agents.filter { !it.isWeb && it.id != agent.id && it.isConfigured }
+        val useRr = RouterStore.isRoundRobinEnabled(prefs)
+        val useSaver = RouterStore.isTokenSaverEnabled(prefs)
 
         worker.execute {
             var usedConn: HttpURLConnection? = null
             try {
-                val result = AgentClient.callAgent(
-                    agent,
-                    historySnapshot,
-                    AgentClient.StreamCallbacks(
-                        onDelta = { partial ->
-                            runOnUiThread {
-                                responseTv.text = partial
-                                scrollToBottom()
+                val res = RouterStore.executeWithFallback(
+                    prefs = prefs,
+                    candidates = chain,
+                    history = historySnapshot,
+                    roundRobin = useRr && chain.size > 1,
+                    comboKey = "chat-default",
+                    tokenSaver = useSaver,
+                    onStatus = { status ->
+                        runOnUiThread { setStatus(status, cViolet) }
+                    },
+                    onDelta = { used, partial ->
+                        runOnUiThread {
+                            if (used.id != agent.id) {
+                                setStatus("Fallback · ${used.name}", cAmber)
                             }
-                        },
-                        onConnection = { conn ->
-                            usedConn = conn
-                            activeConnections.add(conn)
-                        },
-                        isCancelled = { cancelRequested }
-                    )
+                            responseTv.text = partial
+                            scrollToBottom()
+                        }
+                    },
+                    onConnection = { conn ->
+                        usedConn = conn
+                        activeConnections.add(conn)
+                    },
+                    isCancelled = { cancelRequested }
                 )
-                turns.add(ChatTurn("assistant", result, "${agent.name} · ${agent.model}"))
+                val tag = if (res.fellBack) {
+                    "Fallback #${res.attempts - 1} · ${res.usedAgent.name} · ${res.usedAgent.model}"
+                } else {
+                    "${res.usedAgent.name} · ${res.usedAgent.model}"
+                }
+                turns.add(ChatTurn("assistant", res.text, tag))
                 saveActiveHistory()
-                val took = System.currentTimeMillis() - startMs
-                AgentStore.logActivity(prefs, agent.name, "chat.completed", "${agent.model} · ${took}ms", "ok")
                 runOnUiThread {
-                    responseTv.text = result
+                    responseTv.text = res.text
                     setStreamingUi(false)
                     refreshHeader()
                     scrollToBottom()
                 }
             } catch (e: Exception) {
                 val msg = if (cancelRequested) "(Dihentikan)" else "Gagal: ${e.message ?: "koneksi bermasalah"}"
-                AgentStore.logActivity(prefs, agent.name, "chat.error", msg.take(120), "error")
                 runOnUiThread {
                     responseTv.text = msg
                     setStreamingUi(false)
-                    if (cancelRequested) refreshHeader() else setStatus("Connection error", cDanger)
+                    if (cancelRequested) refreshHeader() else setStatus("Route error", cDanger)
                 }
             } finally {
                 usedConn?.let { activeConnections.remove(it) }
@@ -1414,9 +1430,14 @@ class MainActivity : Activity() {
             )
         )
         ossCard.addView(space(8))
-        ossCard.addView(pillButton("+ Connect Hermes / OpenClaw", bgColor = cSurface2) {
+        val ossBtns = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        ossBtns.addView(pillButton("+ Hermes / OpenClaw", bgColor = cSurface2) {
             openAgentEditor(AgentStore.newPreset("hermes"), isNew = true)
-        })
+        }, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(6) })
+        ossBtns.addView(pillButton("✦ Skills Library", bgColor = cSurface2) {
+            selectTab(Tab.SKILLS)
+        }, LinearLayout.LayoutParams(-2, -2))
+        ossCard.addView(ossBtns)
         body.addView(ossCard)
 
         // Connectors section
@@ -1580,6 +1601,216 @@ class MainActivity : Activity() {
             }
             .setNegativeButton("Cancel", null)
             .show()
+    }
+
+    // ─── 9ROUTER HUB (FALLBACK, TOKEN SAVER, FREE AI CATALOG & HEALTH CHECK) ─────
+
+    private fun showRouter() {
+        val scroll = baseScroll()
+        val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+        body.addView(sectionHeader("9Router", "Auto-fallback, token saver, free AI catalog, and live health checks."))
+
+        // Quick action bar: Check All + Install All Free AI
+        val topActions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) }
+        }
+        topActions.addView(
+            primaryButton("● Check All") { checkAllAgentsHealth() },
+            LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(6) }
+        )
+        topActions.addView(
+            pillButton("+ Install Free AI", bgColor = Color.parseColor("#112926"), textColor = cGreen, borderColor = Color.parseColor("#1D4B43")) {
+                installAllFreeProviders()
+            },
+            LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = dp(6) }
+        )
+        body.addView(topActions)
+
+        // Router mode switches (Token Saver + Round-Robin)
+        val modeCard = card(14).apply {
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) }
+        }
+        modeCard.addView(label("Routing Engine", 14.5f, cText, bold = true))
+        modeCard.addView(space(6))
+        val cbSaver = CheckBox(this).apply {
+            text = "Token Saver (RTK-style compact older context)"
+            setTextColor(cSubtext)
+            isChecked = RouterStore.isTokenSaverEnabled(prefs)
+            setOnCheckedChangeListener { _, checked ->
+                RouterStore.setTokenSaverEnabled(prefs, checked)
+                AgentStore.logActivity(prefs, "9Router", "router.saver", if (checked) "ON" else "OFF", "info")
+            }
+        }
+        val cbRr = CheckBox(this).apply {
+            text = "Round-Robin multi-account rotation"
+            setTextColor(cSubtext)
+            isChecked = RouterStore.isRoundRobinEnabled(prefs)
+            setOnCheckedChangeListener { _, checked ->
+                RouterStore.setRoundRobinEnabled(prefs, checked)
+                AgentStore.logActivity(prefs, "9Router", "router.rr", if (checked) "ON" else "OFF", "info")
+            }
+        }
+        modeCard.addView(cbSaver)
+        modeCard.addView(cbRr)
+        modeCard.addView(space(6))
+        val dashBtn = pillButton("Open 9Router Dashboard (port 20128)", bgColor = cSurface2) {
+            selectedWebAgentId = agents.firstOrNull { it.isWeb }?.id.orEmpty()
+            prefs.edit().putString("last_url", "http://localhost:20128").apply()
+            selectTab(Tab.BROWSER)
+        }
+        modeCard.addView(dashBtn)
+        body.addView(modeCard)
+
+        // Live Health & Quota Status per Agent
+        val statsMap = RouterStore.loadAllStats(prefs)
+        val now = System.currentTimeMillis()
+        val statusHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(2), dp(4), dp(2), dp(8))
+        }
+        statusHeader.addView(label("AGENT HEALTH & QUOTA", 11f, cMuted, bold = true), LinearLayout.LayoutParams(0, -2, 1f))
+        statusHeader.addView(pillButton("Reset stats") {
+            RouterStore.resetStats(prefs)
+            showRouter()
+        })
+        body.addView(statusHeader)
+
+        agents.forEach { a ->
+            val st = statsMap[a.id] ?: AgentStats(a.id)
+            val hp = healthMap[a.id]
+            val badgeText = when {
+                hp != null -> "${hp.statusLabel} · ${hp.latencyMs}ms"
+                st.isCoolingDown(now) -> "429 COOLDOWN"
+                a.isWeb -> "WEB"
+                a.isConfigured -> "READY"
+                else -> "NO KEY"
+            }
+            val badgeColor = when {
+                hp?.ok == true -> cGreen
+                hp != null && hp.statusLabel == "NO KEY" -> cMuted
+                hp != null -> cDanger
+                st.isCoolingDown(now) -> cAmber
+                a.isConfigured && !a.isWeb -> cCyan
+                a.isWeb -> cAmber
+                else -> cMuted
+            }
+
+            val item = card(13).apply {
+                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(9) }
+            }
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val info = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            info.addView(label("${a.glyph} ${a.name}", 14f, cText, bold = true, maxLines = 1))
+            val sub = if (a.isWeb) a.webUrl else "${a.model} · ${st.successes} ok / ${st.errors} err · ~${st.estTokens} tok"
+            info.addView(label(sub, 11f, cMuted, maxLines = 1))
+            info.addView(label("● $badgeText${if (hp != null && hp.detail.isNotBlank()) " — ${hp.detail}" else ""}", 11f, badgeColor, bold = true, maxLines = 1))
+            row.addView(info, LinearLayout.LayoutParams(0, -2, 1f))
+            row.addView(pillButton("Test") { checkSingleAgentHealth(a) })
+            item.addView(row)
+            body.addView(item)
+        }
+
+        // Free AI Ecosystem Catalog (12 providers)
+        body.addView(space(10))
+        body.addView(label("FREE & CHEAP AI CATALOG (${RouterStore.freeCatalog.size})", 11f, cMuted, bold = true).apply {
+            setPadding(dp(2), 0, dp(2), dp(8))
+        })
+        RouterStore.freeCatalog.forEach { tpl ->
+            val already = agents.any { it.baseUrl.equals(tpl.baseUrl, ignoreCase = true) && it.model == tpl.model }
+            val item = card(12).apply {
+                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) }
+            }
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val info = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            val tierTag = when (tpl.tier) { 1 -> "T1"; 2 -> "T2 Cheap"; else -> "T3 Free" }
+            info.addView(label("${tpl.glyph} ${tpl.name}  [$tierTag]", 13.5f, cText, bold = true, maxLines = 1))
+            info.addView(label("${tpl.model} · ${tpl.note}", 11f, cMuted, maxLines = 2))
+            row.addView(info, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(8) })
+            if (already) {
+                row.addView(label("Added", 11.5f, cGreen, bold = true))
+            } else {
+                row.addView(pillButton("+ Add") {
+                    val created = RouterStore.toAgentProfile(tpl)
+                    agents.add(created)
+                    AgentStore.saveAgents(prefs, agents)
+                    AgentStore.logActivity(prefs, created.name, "catalog.add", tpl.model, "ok")
+                    openAgentEditor(created, isNew = false)
+                })
+            }
+            item.addView(row)
+            body.addView(item)
+        }
+
+        scroll.addView(body)
+        swapContent(scroll)
+    }
+
+    private fun installAllFreeProviders() {
+        var added = 0
+        RouterStore.freeCatalog.forEach { tpl ->
+            val exists = agents.any { it.baseUrl.equals(tpl.baseUrl, ignoreCase = true) && it.model == tpl.model }
+            if (!exists) {
+                agents.add(RouterStore.toAgentProfile(tpl))
+                added++
+            }
+        }
+        if (added > 0) {
+            AgentStore.saveAgents(prefs, agents)
+            AgentStore.logActivity(prefs, "9Router", "catalog.bulk", "Installed $added free/cheap provider presets", "ok")
+            Toast.makeText(this, "Installed $added AI providers! Add your API keys on the ones you use.", Toast.LENGTH_LONG).show()
+        } else {
+            Toast.makeText(this, "All catalog providers are already installed.", Toast.LENGTH_SHORT).show()
+        }
+        showRouter()
+    }
+
+    private fun checkSingleAgentHealth(agent: AgentProfile) {
+        setStatus("Checking ${agent.name}…", cViolet)
+        worker.execute {
+            val res = AgentClient.pingAgent(agent)
+            healthMap[agent.id] = res
+            AgentStore.logActivity(
+                prefs, agent.name, "health.check",
+                "${res.statusLabel} (${res.detail})",
+                if (res.ok) "ok" else if (res.statusLabel == "NO KEY") "info" else "error"
+            )
+            runOnUiThread {
+                Toast.makeText(this, "${agent.name}: ${res.statusLabel} (${res.detail})", Toast.LENGTH_SHORT).show()
+                refreshHeader()
+                if (activeTab == Tab.ROUTER) showRouter()
+            }
+        }
+    }
+
+    private fun checkAllAgentsHealth() {
+        setStatus("Checking ${agents.size} agents…", cViolet)
+        val remaining = java.util.concurrent.atomic.AtomicInteger(agents.size)
+        val online = java.util.concurrent.atomic.AtomicInteger(0)
+        agents.toList().forEach { agent ->
+            worker.execute {
+                val res = AgentClient.pingAgent(agent)
+                healthMap[agent.id] = res
+                if (res.ok) online.incrementAndGet()
+                if (remaining.decrementAndGet() == 0) {
+                    val okCount = online.get()
+                    AgentStore.logActivity(prefs, "9Router", "health.all", "$okCount / ${agents.size} online", if (okCount > 0) "ok" else "info")
+                    runOnUiThread {
+                        Toast.makeText(this, "Health check done: $okCount / ${agents.size} online", Toast.LENGTH_LONG).show()
+                        refreshHeader()
+                        if (activeTab == Tab.ROUTER) showRouter()
+                    }
+                }
+            }
+        }
     }
 
     // ─── HELPERS ─────────────────────────────────────────────────────────────────
